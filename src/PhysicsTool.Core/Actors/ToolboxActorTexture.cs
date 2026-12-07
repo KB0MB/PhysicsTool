@@ -10,11 +10,11 @@ namespace HKCLTool;
 internal static class ToolboxActorTexture
 {
     private static readonly object Gx2Gate = new();
-    internal static VisualModelTexture DecodeEffectSurface(string name, int width, int height, uint format, uint tileMode, byte[] data)
+    internal static VisualModelTexture DecodeEffectSurface(string name, int width, int height, uint format, uint tileMode, byte[] data, uint swizzle = 0)
     {
         Validate(width, height);
         var surface = new GX2.GX2Surface { width = (uint)width, height = (uint)height, depth = 1, dim = 1,
-            format = format, tileMode = tileMode, data = data, numMips = 1, numArray = 1 };
+            format = format, tileMode = tileMode, swizzle = swizzle, data = data, numMips = 1, numArray = 1 };
         byte[] raw;
         lock (Gx2Gate) raw = GX2.Decode(surface, 0, 0);
         var compression = format switch { 0x34 => CompressionFormat.Bc4, 0x35 => CompressionFormat.Bc5,
@@ -55,7 +55,7 @@ internal static class ToolboxActorTexture
         if (width is < 1 or > 16384 || height is < 1 or > 16384 || (long)width * height > 64 * 1024 * 1024)
             throw new InvalidDataException("The texture dimensions exceed the viewer limit.");
     }
-    public static VisualModelTexture Decode(WiiTexture tex)
+    public static VisualModelTexture Decode(WiiTexture tex, int layer = 0, WiiTexture? mipSource = null, bool arrayLevels = false)
     {
         int width = checked((int)tex.Width), height = checked((int)tex.Height); Validate(width, height);
         var format = Format(tex.Format.ToString());
@@ -64,12 +64,30 @@ internal static class ToolboxActorTexture
             numMips = 1, mipOffset = tex.MipOffsets, tileMode = (uint)tex.TileMode, swizzle = tex.Swizzle, numArray = tex.ArrayLength };
         byte[] raw;
         // Toolbox's GX2 address library has static scratch state.
-        lock (Gx2Gate) raw = GX2.Decode(surface, 0, 0);
+        int slice = Math.Clamp(layer, 0, Math.Max(1, (int)tex.ArrayLength) - 1);
+        lock (Gx2Gate) raw = arrayLevels ? GX2.DecodeArrayLevel(surface, slice, 0) : GX2.Decode(surface, slice, 0);
         var pixels = DecodeSurface(raw, width, height, format);
         SwizzleChannels(pixels, [(int)tex.CompSelR, (int)tex.CompSelG, (int)tex.CompSelB, (int)tex.CompSelA], false);
-        return Texture(tex.Name, width, height, pixels, tex.Format.ToString());
+        var mips = new List<byte[]>();
+        if (mipSource != null && mipSource.MipData.Length > 0)
+        {
+            if (mipSource.Name != tex.Name || mipSource.Width != tex.Width || mipSource.Height != tex.Height ||
+                mipSource.Format != tex.Format || mipSource.MipCount != tex.MipCount ||
+                tex.MipCount > 1 + (int)Math.Log2(Math.Max(width, height)))
+                throw new InvalidDataException("Mismatched native texture mip chain: " + tex.Name);
+            surface.numMips = tex.MipCount; surface.mipData = mipSource.MipData;
+            surface.mipOffset = mipSource.MipOffsets; surface.mip_swizzle = mipSource.Swizzle;
+            for (int level = 1; level < tex.MipCount; level++)
+            {
+                lock (Gx2Gate) raw = arrayLevels ? GX2.DecodeArrayLevel(surface, slice, level) : GX2.Decode(surface, slice, level);
+                var decoded = DecodeSurface(raw, Math.Max(1, width >> level), Math.Max(1, height >> level), format);
+                SwizzleChannels(decoded, [(int)tex.CompSelR, (int)tex.CompSelG, (int)tex.CompSelB, (int)tex.CompSelA], false);
+                mips.Add(decoded);
+            }
+        }
+        return Texture(tex.Name, width, height, pixels, tex.Format.ToString(), mips);
     }
-    public static VisualModelTexture Decode(NxTexture tex, int surface = 0, bool orin = false)
+    public static VisualModelTexture Decode(NxTexture tex, int surface = 0, bool orin = false, bool arrayMips = false)
     {
         int width = checked((int)tex.Width), height = checked((int)tex.Height); Validate(width, height);
         if (tex.Format.ToString().StartsWith("ASTC_", StringComparison.Ordinal))
@@ -91,7 +109,25 @@ internal static class ToolboxActorTexture
         var raw = Deswizzle(tex.TextureData[surface][0], w, h, format.Bytes, (int)tex.TileMode, (int)tex.BlockHeightLog2, orin);
         var pixels = DecodeSurface(raw, width, height, format);
         SwizzleChannels(pixels, [(int)tex.ChannelRed, (int)tex.ChannelGreen, (int)tex.ChannelBlue, (int)tex.ChannelAlpha], true);
-        return Texture(tex.Name, width, height, pixels, tex.Format.ToString());
+        var levels = new List<byte[]>();
+        if (arrayMips)
+        {
+            // BNTX offsets are relative to each slice. The library's individual
+            // mip buffers for array textures divide those offsets by the layer count.
+            var slice = tex.TextureData[surface][0];
+            for (int level = 1; level < tex.MipCount; level++)
+            {
+                int mw = Math.Max(1, width >> level), mh = Math.Max(1, height >> level);
+                int start = checked((int)tex.MipOffsets[level]);
+                int end = level + 1 < tex.MipCount ? checked((int)tex.MipOffsets[level+1]) : slice.Length;
+                var linear = Deswizzle(slice.AsSpan(start, end-start).ToArray(), (mw+format.Block-1)/format.Block,
+                    (mh+format.Block-1)/format.Block, format.Bytes, (int)tex.TileMode, (int)tex.BlockHeightLog2, orin);
+                var mip = DecodeSurface(linear, mw, mh, format);
+                SwizzleChannels(mip, [(int)tex.ChannelRed, (int)tex.ChannelGreen, (int)tex.ChannelBlue, (int)tex.ChannelAlpha], true);
+                levels.Add(mip);
+            }
+        }
+        return Texture(tex.Name, width, height, pixels, tex.Format.ToString(), levels);
     }
     internal static byte[] Deswizzle(byte[] source, int width, int height, int bytes, int tileMode, int log2, bool orin = false)
     {
@@ -146,9 +182,10 @@ internal static class ToolboxActorTexture
             }
         }
     }
-    private static VisualModelTexture Texture(string name, int width, int height, byte[] pixels, string format) => new()
+    private static VisualModelTexture Texture(string name, int width, int height, byte[] pixels, string format, IReadOnlyList<byte[]>? mips = null) => new()
     {
         Name = name, SourcePath = name, Width = width, Height = height, Pixels = pixels,
+        MipPixels = mips ?? Array.Empty<byte[]>(),
         // Decompression preserves encoded sRGB bytes; decode them only when sampling color textures.
         IsSrgb = format.Contains("SRGB", StringComparison.OrdinalIgnoreCase),
         AlphaMode = pixels.Where((_, index) => index % 4 == 3).Any(a => a < 250) ? VisualModelAlphaMode.Cutout : VisualModelAlphaMode.Opaque

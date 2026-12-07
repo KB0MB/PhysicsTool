@@ -7,7 +7,25 @@ namespace HKCLTool;
 // Material clocks are independent of skeletal animation and each auto clip loops at its own length.
 internal sealed class ToolboxAutoMaterialAnimation
 {
-    private sealed record Channel(int Component, float Constant, ToolboxActorAnimation.Curve? Curve);
+    private enum Wrap { Clamp, Repeat, Mirror, RelativeRepeat }
+    // The bundled Wii U reader retains the packed wrap bits but exposes no wrap properties.
+    private static readonly System.Reflection.FieldInfo WiiCurveFlags = typeof(ResU.AnimCurve).GetField("_flags",
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance) ?? throw new MissingFieldException("Wii U AnimCurve._flags");
+    private sealed record MaterialCurve(ToolboxActorAnimation.Curve Keys, float Start, float End, Wrap Pre, Wrap Post, float Delta)
+    {
+        public float Sample(double frame)
+        {
+            if (frame >= Start && frame <= End) return Keys.Sample(frame);
+            var mode = frame < Start ? Pre : Post;
+            double span = (double)End - Start;
+            if (span <= 0 || mode == Wrap.Clamp) return Keys.Sample(frame < Start ? Start : End);
+            double cycles = Math.Floor((frame - Start) / span);
+            double phase = frame - Start - cycles * span;
+            double local = mode == Wrap.Mirror && cycles % 2 != 0 ? End - phase : Start + phase;
+            return Keys.Sample(local) + (mode == Wrap.RelativeRepeat ? (float)(cycles * Delta) : 0);
+        }
+    }
+    private sealed record Channel(int Component, float Constant, MaterialCurve? Curve);
     private sealed record Track(double Length, bool Loop, Channel[] Channels, double? FixedFrame);
     private sealed record Parameter(string Material, string Name, bool TexSrt, float[] Base, List<Track> Tracks);
     private sealed record Binding(Parameter Parameter, Dictionary<string, float[]> Parameters, float[] Values);
@@ -21,6 +39,14 @@ internal sealed class ToolboxAutoMaterialAnimation
     {
         int index = name.IndexOf("_auto", StringComparison.OrdinalIgnoreCase);
         return index >= 0 && (index + 5 == name.Length || name[index + 5] == '_');
+    }
+
+    internal static bool MatchesModel(string animation, string model, IEnumerable<string> modelNames)
+    {
+        // Shared archives can contain several variants with identically named materials.
+        string? owner = modelNames.Where(name => animation.StartsWith(name + "_", StringComparison.Ordinal))
+            .OrderByDescending(name => name.Length).FirstOrDefault();
+        return owner == null || owner == model;
     }
 
     internal ToolboxAutoMaterialAnimation(ToolboxBfresDocument document, string modelName, List<string>? warnings)
@@ -44,8 +70,18 @@ internal sealed class ToolboxAutoMaterialAnimation
         Sample(0);
     }
 
+    internal void PlayState(ToolboxBfresDocument source, string clip, List<string> warnings, bool mergedCopies = false,
+        (string Target, string Source)? trackAlias = null)
+    {
+        Read(_document, _modelName, warnings, source, clip, null, mergedCopies, trackAlias);
+        _bindings.Clear();
+        foreach (var (name, mesh) in _meshes) BindParameters(name, mesh);
+        Sample(0);
+    }
+
     private void Read(ToolboxBfresDocument document, string modelName, List<string>? warnings,
-        ToolboxBfresDocument animationSource, string? clip, double? fixedFrame)
+        ToolboxBfresDocument animationSource, string? clip, double? fixedFrame, bool mergedCopies = false,
+        (string Target, string Source)? trackAlias = null)
     {
         dynamic? model = document.Models.FirstOrDefault(m => (string)m.Name == modelName);
         if (model == null) return;
@@ -58,10 +94,21 @@ internal sealed class ToolboxAutoMaterialAnimation
         {
             string animationName = animation.Name;
             if (clip == null ? !IsAutomatic(animationName) : animationName != clip && animationName != clip + "_fsp" && animationName != clip + "_fts" && animationName != clip + "_fcl") continue;
+            if (clip == null && !MatchesModel(animationName, modelName, document.Models.Select(m => (string)m.Name))) continue;
             var tracks = ToolboxBfresDocument.Items(animationSource.IsSwitch ? (object)animation.MaterialAnimDataList : (object)animation.ShaderParamMatAnims);
-            foreach (dynamic materialTrack in tracks)
+            var byName = tracks.ToLookup(t => (string)t.Name, StringComparer.Ordinal);
+            foreach (var (materialName, material) in materials)
             {
-                if (!materials.TryGetValue((string)materialTrack.Name, out var material)) continue;
+                string trackName = materialName;
+                if (trackAlias is {} alias && trackName == alias.Target && !byName.Contains(trackName))
+                    trackName = alias.Source;
+                if (mergedCopies && !byName.Contains(trackName))
+                {
+                    int split = trackName.LastIndexOf("_DUP", StringComparison.Ordinal);
+                    if (split > 0 && split + 4 < trackName.Length && trackName[(split + 4)..].All(char.IsAsciiDigit))
+                        trackName = trackName[..split];
+                }
+                foreach (dynamic materialTrack in byName[trackName])
                 foreach (dynamic info in ToolboxBfresDocument.Items((object)materialTrack.ParamAnimInfos))
                 {
                     try
@@ -75,7 +122,7 @@ internal sealed class ToolboxAutoMaterialAnimation
                         int offset = (int)definition.DataOffset, size = (int)definition.DataSize;
                         byte[] bytes = material.ShaderParamData;
                         if (size < (srt ? 24 : 4) || offset < 0 || offset > bytes.Length - size) throw new InvalidDataException("Invalid parameter data");
-                        var parameter = _parameters.FirstOrDefault(p => p.Material == (string)materialTrack.Name && p.Name == name);
+                        var parameter = _parameters.FirstOrDefault(p => p.Material == materialName && p.Name == name);
                         if (parameter == null)
                         {
                             var values = new float[size / 4];
@@ -85,7 +132,7 @@ internal sealed class ToolboxAutoMaterialAnimation
                                 values[i] = srt && i == 0 ? document.IsSwitch ? BinaryPrimitives.ReadUInt32LittleEndian(word) : BinaryPrimitives.ReadUInt32BigEndian(word)
                                     : document.IsSwitch ? BinaryPrimitives.ReadSingleLittleEndian(word) : BinaryPrimitives.ReadSingleBigEndian(word);
                             }
-                            parameter = new((string)materialTrack.Name, name, srt, values, []); _parameters.Add(parameter);
+                            parameter = new(materialName, name, srt, values, []); _parameters.Add(parameter);
                         }
                         var channels = new List<Channel>();
                         for (int i = 0; i < (int)info.ConstantCount; i++)
@@ -106,7 +153,10 @@ internal sealed class ToolboxAutoMaterialAnimation
                             if (target % 4 != 0 || (uint)component >= parameter.Base.Length || frames.Length == 0 || keys.GetLength(0) < frames.Length || keys.GetLength(1) < coefficients)
                                 throw new InvalidDataException("Invalid material curve");
                             if (curveType is not ("Cubic" or "Linear" or "StepFloat")) throw new InvalidDataException("Unsupported material curve " + curveType);
-                            channels.Add(new(component, 0, new(target, frames, keys, (float)curve.Scale, (float)curve.Offset, curveType)));
+                            ushort flags = (object)curve is ResU.AnimCurve wiiCurve
+                                ? (ushort)WiiCurveFlags.GetValue(wiiCurve)! : (ushort)curve.SourceFlags;
+                            channels.Add(new(component, 0, new(new(target, frames, keys, (float)curve.Scale, (float)curve.Offset, curveType),
+                                (float)curve.StartFrame, (float)curve.EndFrame, (Wrap)((flags >> 8) & 3), (Wrap)((flags >> 12) & 3), (float)curve.Delta)));
                         }
                         if (channels.Count > 0) parameter.Tracks.Add(new(Math.Max(1, (int)animation.FrameCount), animation.Flags.ToString().Contains("Loop"), channels.ToArray(), fixedFrame));
                     }

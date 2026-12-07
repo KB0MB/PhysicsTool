@@ -198,3 +198,18 @@ The managed ASTC decoder is copied from its ASTC directory, retaining the
 Ryujinx namespace and FasTC source reference. Source attribution and Toolbox's
 GPL-3.0 license are bundled under Licenses/ToolboxAstc. The decoder source is
 included in the PhysicsTool repository under PhysicsTool/ThirdParty/ToolboxAstc.
+
+Ice Spear map editor
+-------------------
+BotW section coordinates, layered map/pack precedence, TSCB tile selection,
+height-grid layout, terrain material mappings, edge stitching, water geometry
+and sparse-tile fallback, map selection, terrain shaders and water shaders
+are ported from Ice Spear
+by Max Bebok and contributors (GPL-3.0), including the user's improved fork.
+Copyright (c) 2020 Max Bebok. Full license: Licenses/Ice-Spear-LICENSE.txt.
+https://github.com/creep3rcrafter/ice-spear
+The C# adaptation is included in src/PhysicsTool.Core/BotwMap*.cs and
+BotwTerrain*.cs, with viewport adapters in BotwMapSelector.cs and
+Rendering/BotwFieldRenderer.cs. Shader sources are preserved under
+Rendering/Shaders/BotwField. PhysicsTool uses its existing Avalonia viewport and
+Killz's credited BotW model shaders rather than Ice Spear's separate windows.

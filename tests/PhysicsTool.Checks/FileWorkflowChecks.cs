@@ -71,6 +71,10 @@ internal static class FileWorkflowChecks
         (DesktopPreferences.Load(prefsPath) with { ConversionPlatform = HKCLTool.HkclPlatform.Switch }).Save(prefsPath);
         (DesktopPreferences.Load(prefsPath) with { Language = "ja", ViewportFps = 30 }).Save(prefsPath);
         Require(DesktopPreferences.Load(prefsPath).ConversionPlatform == HKCLTool.HkclPlatform.Switch, "Settings changes lost the conversion platform");
+        Require(!DesktopPreferences.Load(prefsPath).HighlightModSections,"Highlight should be opt-in");
+        (DesktopPreferences.Load(prefsPath) with { HighlightModSections=true }).Save(prefsPath);
+        (DesktopPreferences.Load(prefsPath) with { ViewportFps=60 }).Save(prefsPath);
+        Require(DesktopPreferences.Load(prefsPath).HighlightModSections,"Another setting cleared Highlight Mod Sections");
         new DesktopPreferences("fr", false, 30).Save(prefsPath);
         Require(DesktopPreferences.Load(prefsPath) == new DesktopPreferences("fr", false, 30) && File.ReadAllText(prefsPath).Contains("Unrelated"), "Preference save/load discarded values");
         File.WriteAllText(prefsPath, "{\"AnimationFramesPerSecond\":30,\"Unrelated\":7}");

@@ -28,6 +28,7 @@
     <EmbeddedResource Include="Rendering/Shaders/*" />
     <EmbeddedResource Include="Rendering/Shaders/BotwNative/*" />
     <EmbeddedResource Include="Rendering/Shaders/TotkNative/*" />
+    <EmbeddedResource Include="Rendering/Shaders/BotwField/*" />
     <EmbeddedResource Include="../../PhysicsTool/Languages/*.json" Link="Languages/%(Filename)%(Extension)" />
     <EmbeddedResource Include="Languages/*.json" WithCulture="false" />
     <EmbeddedResource Include="../../PhysicsTool/Resources/VisualModel/*.png" Link="Textures/%(Filename)%(Extension)" />

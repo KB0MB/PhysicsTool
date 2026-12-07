@@ -9,6 +9,16 @@ public static class ModelTextures
 {
     private static readonly Lazy<VisualModelTexture> Fallback = new(() => Resource("ToolboxDefaultTexture.png"));
     public static VisualModelTexture Default => Fallback.Value;
+    private static readonly Lazy<VisualModelTexture> Marker = new(() =>
+    {
+        using var stream = Avalonia.Platform.AssetLoader.Open(new Uri("avares://PhysicsTool/Assets/PhysicsTool.png"));
+        using var memory = new MemoryStream(); stream.CopyTo(memory);
+        var logo = Decode(memory.ToArray(), "PhysicsTool actor marker");
+        // Alpha is used to composite the logo onto the solid box in the marker shader.
+        return new() { Name = logo.Name, Width = logo.Width, Height = logo.Height,
+            Pixels = logo.Pixels, AlphaMode = VisualModelAlphaMode.Opaque };
+    });
+    internal static VisualModelTexture ActorMarker => Marker.Value;
     public static VisualModelTexture Resource(string name)
     {
         var assembly = typeof(ModelTextures).Assembly;

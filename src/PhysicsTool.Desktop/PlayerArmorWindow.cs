@@ -11,24 +11,26 @@ internal sealed class PlayerArmorWindow : Window
     private readonly Dictionary<PlayerArmorSlot, ComboBox> _slots = new();
     private readonly CancellationTokenSource _lifetime = new();
 
-    internal PlayerArmorWindow(PlayerArmorCatalog catalog, IReadOnlyDictionary<PlayerArmorSlot, string> equipped,
+    internal PlayerArmorWindow(PlayerArmorCatalog? catalog, IReadOnlyDictionary<PlayerArmorSlot, string> equipped,
         Func<IReadOnlyDictionary<PlayerArmorSlot, string>, CancellationToken, Task> apply,
         PlayerWeaponCatalog? weapons = null, IReadOnlyDictionary<PlayerWeaponKind, PlayerWeaponSelection>? selectedWeapons = null,
         Func<IReadOnlyDictionary<PlayerArmorSlot, string>, IReadOnlyDictionary<PlayerWeaponKind, PlayerWeaponSelection>, CancellationToken, Task>? applyEquipment = null)
     {
-        Title = "Player equipment"; Width = 640; MinWidth = 560;
+        Title = "Equipment"; Width = 640; MinWidth = 560;
         SizeToContent = SizeToContent.Height; WindowStartupLocation = WindowStartupLocation.CenterOwner;
         var panel = new StackPanel { Spacing = 16, Margin = new Thickness(20) };
         var grid = new Grid { ColumnDefinitions = new("Auto,*"), RowDefinitions = new("Auto,Auto,Auto"), RowSpacing = 12, ColumnSpacing = 16 };
         var weaponPanel = weapons == null ? null : new PlayerWeaponsPanel(weapons, selectedWeapons ?? new Dictionary<PlayerWeaponKind, PlayerWeaponSelection>());
-        var tabs = new TabControl { ItemsSource = new[] { new TabItem { Header = "Armor", Content = grid },
-            new TabItem { Header = "Weapons", Content = weaponPanel, IsVisible = weaponPanel != null } } };
+        var items = new List<TabItem>();
+        if (catalog != null) items.Add(new TabItem { Header = "Armor", Content = grid });
+        if (weaponPanel != null) items.Add(new TabItem { Header = "Weapons", Content = weaponPanel });
+        var tabs = new TabControl { ItemsSource = items, SelectedIndex = 0 };
         grid.Margin = new Thickness(0, 16, 0, 0);
         panel.Children.Add(tabs);
-        foreach (var slot in Enum.GetValues<PlayerArmorSlot>())
+        foreach (var slot in catalog == null ? [] : Enum.GetValues<PlayerArmorSlot>())
         {
             var label = new TextBlock { Text = slot switch { PlayerArmorSlot.Head => "Head", PlayerArmorSlot.Upper => "Upper body", _ => "Lower body" }, VerticalAlignment = VerticalAlignment.Center };
-            var choices = catalog.Entries.Where(e => e.Slot == slot).ToArray();
+            var choices = catalog!.Entries.Where(e => e.Slot == slot).ToArray();
             var selector = new ComboBox { Name = "PlayerArmor" + slot, ItemsSource = choices, MinWidth = 280,
                 HorizontalAlignment = HorizontalAlignment.Stretch, MaxDropDownHeight = 360, IsTextSearchEnabled = true,
                 SelectedItem = catalog.VisibleEntry(slot, equipped.GetValueOrDefault(slot)) };
@@ -45,7 +47,7 @@ internal sealed class PlayerArmorWindow : Window
         buttons.Children.Add(defaults); Grid.SetColumn(accept, 2); buttons.Children.Add(accept);
         Grid.SetColumn(close, 3); buttons.Children.Add(close); panel.Children.Add(buttons);
         Content = panel;
-        var current = equipped.ToDictionary(p => p.Key, p => catalog.VisibleEntry(p.Key, p.Value)?.Name ?? p.Value);
+        var current = equipped.ToDictionary(p => p.Key, p => catalog?.VisibleEntry(p.Key, p.Value)?.Name ?? p.Value);
         var currentWeapons = new Dictionary<PlayerWeaponKind, PlayerWeaponSelection>(selectedWeapons ?? new Dictionary<PlayerWeaponKind, PlayerWeaponSelection>());
         bool busy = false, closed = false;
         void UpdateApply() => accept.IsEnabled = !busy && _slots.All(p => p.Value.SelectedItem is PlayerArmorEntry) &&
@@ -53,7 +55,7 @@ internal sealed class PlayerArmorWindow : Window
             (weaponPanel != null && (weaponPanel.Selection.Count != currentWeapons.Count || weaponPanel.Selection.Any(p => currentWeapons.GetValueOrDefault(p.Key) != p.Value))));
         foreach (var selector in _slots.Values) selector.SelectionChanged += (_, _) => UpdateApply();
         if (weaponPanel != null) weaponPanel.Changed += UpdateApply;
-        defaults.Click += (_, _) => { foreach (var (slot, selector) in _slots) selector.SelectedItem = catalog.Default(slot); weaponPanel?.Clear(); };
+        defaults.Click += (_, _) => { foreach (var (slot, selector) in _slots) selector.SelectedItem = catalog!.Default(slot); weaponPanel?.Clear(); };
         close.Click += (_, _) => Close();
         Closed += (_, _) => { closed = true; _lifetime.Cancel(); if (!busy) _lifetime.Dispose(); };
         accept.Click += async (_, _) =>

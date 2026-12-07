@@ -18,6 +18,11 @@ public sealed partial class PhysicsViewport
     internal Vector3 TransformPivot => _transformPivot;
     private Key _transformKey, _transformAxis;
     private bool _transformPlane;
+    internal Func<Matrix4x4?>? SelectionOrientation { get; set; }
+    internal bool FlyLooking => _looking;
+    private Matrix4x4? _startOrientation;
+    private bool _localAxis;
+    private readonly HashSet<Key> _heldConstraintKeys = [];
     private Point _transformStart;
     private Vector3 _transformPivot;
     private Matrix4x4 _transformDelta = Matrix4x4.Identity;
@@ -50,7 +55,9 @@ public sealed partial class PhysicsViewport
             else if (e.Key is Key.X or Key.Y or Key.Z && !e.KeyModifiers.HasFlag(KeyModifiers.Alt))
             {
                 var plane = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
-                _transformAxis = _transformAxis == e.Key && _transformPlane == plane ? Key.None : e.Key;
+                bool repeated = _transformAxis == e.Key && _transformPlane == plane;
+                _localAxis = repeated && !_localAxis && _startOrientation.HasValue && _transformKey is Key.G or Key.R;
+                _transformAxis = repeated && !_localAxis ? Key.None : e.Key;
                 _transformPlane = _transformAxis != Key.None && plane;
                 MoveTransform(_last);
             }
@@ -59,7 +66,7 @@ public sealed partial class PhysicsViewport
         if (!CanTransform || !IsTransformShortcut(e)) return false;
         _modelTransform = ModelTransformContext?.Invoke();
         if (ModelTransformContext != null && (_modelTransform == null || e.Key == Key.S)) return false;
-        if (_modelTransform == null && (!CanSelect || !ShowPhysics)) return false;
+        if (_modelTransform == null && (!CanSelect || !ShowPhysics && ModelItemPicker == null)) return false;
         if (TranslationOnly && e.Key != Key.G) return false;
         var points = _modelTransform is { } model ? new[] { model.Pivot }
             : SelectionPoints().Where(p => ActiveSelection.Contains(p.Index)).Select(p => p.Position).ToArray();
@@ -67,6 +74,8 @@ public sealed partial class PhysicsViewport
         EndGesture(); CancelCameraTransition();
         _transformPivot = points.Aggregate(Vector3.Zero, (a, b) => a + b) / points.Length;
         _transformStart = _last; _transformAxis = Key.None; _transformPlane = false; _transformKey = e.Key; _transformDelta = Matrix4x4.Identity;
+        _startOrientation = SelectionOrientation?.Invoke(); _localAxis = false;
+        _heldConstraintKeys.Clear();
         TransformStarted?.Invoke(); return true;
     }
     private void MoveTransform(Point point)
@@ -75,7 +84,7 @@ public sealed partial class PhysicsViewport
         var rotation = _modelTransform?.Rotation ?? Rotation;
         var pixelsPerUnit = _modelTransform?.PixelsPerUnit ?? PixelsPerUnit;
         var viewDirection = _modelTransform == null ? ViewDirection : Vector3.TransformNormal(Vector3.UnitZ, Matrix4x4.Transpose(rotation));
-        var axis = _transformAxis switch { Key.X => Vector3.UnitX, Key.Y => Vector3.UnitY, Key.Z => Vector3.UnitZ, _ => viewDirection };
+        var axis = _transformAxis == Key.None ? viewDirection : ConstraintDirection(_transformAxis);
         Matrix4x4 transform;
         if (_transformKey == Key.G)
         {
@@ -117,6 +126,12 @@ public sealed partial class PhysicsViewport
     internal IEnumerable<Key> TransformGuideAxes => !TransformActive || _transformAxis == Key.None
         ? [] : new[] { Key.X, Key.Y, Key.Z }.Where(key => _transformPlane ? key != _transformAxis : key == _transformAxis);
 
+    private Vector3 ConstraintDirection(Key key)
+    {
+        var axis = key switch { Key.X => Vector3.UnitX, Key.Y => Vector3.UnitY, _ => Vector3.UnitZ };
+        return _localAxis && _startOrientation is {} orientation ? Vector3.Normalize(Vector3.TransformNormal(axis, orientation)) : axis;
+    }
+
     private void DrawTransformGuides(DrawingContext context)
     {
         Point ProjectGuide(Vector3 point) => ModelTransformProjection?.Invoke(point) ?? Project(point);
@@ -125,7 +140,7 @@ public sealed partial class PhysicsViewport
             Math.Abs(pivot.X) + Math.Abs(pivot.Y);
         foreach (var key in TransformGuideAxes)
         {
-            var axis = key switch { Key.X => Vector3.UnitX, Key.Y => Vector3.UnitY, _ => Vector3.UnitZ };
+            var axis = ConstraintDirection(key);
             var color = key switch { Key.X => ViewportColor("#EF7378", "#B33745"), Key.Y => ViewportColor("#79CD8F", "#237841"), _ => ViewportColor("#74ACF0", "#226EAC") };
             var pen = new Pen(new SolidColorBrush(color), 1.5);
             var direction = ProjectGuide(_transformPivot + axis) - pivot;

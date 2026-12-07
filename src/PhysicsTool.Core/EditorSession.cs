@@ -70,9 +70,17 @@ public sealed class EditorSession
     {
         if (!CanSimulate)
             throw new InvalidOperationException("The selected cloth cannot be simulated with the available kernels.");
-        var solver = new HkclPreviewSimulator(Document.IsBphcl ? Document.GetTotkSimulationPreview(ClothIndex) : Document.GetParticlePreview(ClothIndex));
+        var solver = CreatePoseSimulator(Document.IsBphcl ? Document.GetTotkSimulationPreview(ClothIndex) : Document.GetParticlePreview(ClothIndex));
         solver.SetWindProfile(SelectedWindProfile);
         return solver;
+    }
+
+    internal HkclPreviewSimulator CreatePoseSimulator(ParticlePreviewData source)
+    {
+        // Animation-to-simulation initializes free vertices from Skin, not just the fixed anchors.
+        if (!Document.IsReadOnlyExternal)
+            BotwActorScene.AddParticlePoseReferences(source, Document.GetParticleBoneAttachments(ClothIndex));
+        return new HkclPreviewSimulator(source);
     }
 
     public void New(string name, int format)

@@ -13,7 +13,7 @@ internal sealed class ToolboxBfresDocument
     public object Resource { get; }
     public bool IsSwitch { get; }
     public ToolboxBfresDocument(byte[] source, string? sourcePath = null) : this(source, sourcePath, null) { }
-    public ToolboxBfresDocument(byte[] source, string? sourcePath, byte[]? externalStrings)
+    public ToolboxBfresDocument(byte[] source, string? sourcePath, byte[]? externalStrings, ResourceCompressionGame? compressionGame = ResourceCompressionGame.Totk)
     {
         var bytes = source.AsSpan().StartsWith("Yaz0"u8) ? BotwYaz0.Decode(source) : source;
         if (bytes.Length < 32 || !bytes.AsSpan().StartsWith("FRES"u8)) throw new InvalidDataException("The referenced model resource is not BFRES.");
@@ -41,7 +41,7 @@ internal sealed class ToolboxBfresDocument
                 try
                 {
                     ResS.StringCache.Strings = new();
-                    using var names = new MemoryStream(new TotkResourceCompression().Decode(File.ReadAllBytes(table), TotkResourceCompression.Roots(table)));
+                    using var names = new MemoryStream(new TotkResourceCompression(compressionGame).Decode(File.ReadAllBytes(table), TotkResourceCompression.Roots(table)));
                     _ = new ResS.ResFile(names);
                     Resource = new ResS.ResFile(stream);
                 }
@@ -50,6 +50,33 @@ internal sealed class ToolboxBfresDocument
             else Resource = IsSwitch ? new ResS.ResFile(stream) : new ResU.ResFile(stream);
         }
         if (IsSwitch) OotAnimationTracks.Read(bytes, SkeletalAnimations);
+        else if (Resource is ResU.ResFile wii && bytes[4] == 4 && bytes[5] == 5)
+        {
+            // BotW v4.5 FVIS defaults are packed in big-endian 32-bit words.
+            // The bundled reader instead exposes all-false defaults for short tracks.
+            RestoreVisibilityDefaults(bytes, wii);
+        }
+    }
+    private static void RestoreVisibilityDefaults(byte[] bytes, ResU.ResFile wii)
+    {
+        if (wii.BoneVisibilityAnims.Count + wii.MatVisibilityAnims.Count == 0) return;
+        int Int(int offset) => System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(offset));
+        for (int p = 0; p < bytes.Length - 52; p += 4)
+        {
+            int delta = bytes.AsSpan(p).IndexOf("FVIS"u8);
+            if (delta < 0) break;
+            p += delta;
+            if (p > bytes.Length - 52) break;
+            long name = (long)p + 4 + Int(p+4), bits = (long)p + 44 + Int(p+44);
+            int count = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan(p+20));
+            if (name < 0 || name >= bytes.Length || bits < 0 || bits + 4L*((count+31)/32) > bytes.Length) continue;
+            int length = bytes.AsSpan((int)name, Math.Min(256,bytes.Length-(int)name)).IndexOf((byte)0);
+            if (length <= 0) continue;
+            string key = System.Text.Encoding.UTF8.GetString(bytes,(int)name,length);
+            if (!wii.BoneVisibilityAnims.TryGetValue(key,out var anim) && !wii.MatVisibilityAnims.TryGetValue(key,out anim)) continue;
+            if (anim.Names.Count != count || anim.BaseDataList.Length != count || Int(p+44)==0) continue;
+            for (int i=0;i<count;i++) anim.BaseDataList[i]=(Int((int)bits+4*(i/32)) & (1<<(i%32)))!=0;
+        }
     }
     public dynamic[] Models => Items(((dynamic)Resource).Models);
     public dynamic[] SkeletalAnimations => Items(((dynamic)Resource).SkeletalAnims);
@@ -62,12 +89,21 @@ internal sealed class ToolboxBfresDocument
             ? value.GetType().GetProperty("Value")!.GetValue(value)! : value).ToArray();
     }
 
-    public void ReadTextures(Dictionary<string, VisualModelTexture> textures, List<string> warnings)
+    public void ReadTextures(Dictionary<string, VisualModelTexture> textures, List<string> warnings, ToolboxBfresDocument? mipDocument = null, IReadOnlySet<string>? only = null)
     {
         if (Resource is ResU.ResFile wii)
         {
             foreach (var tex in wii.Textures.Values)
-                Try(tex.Name, () => ToolboxActorTexture.Decode(tex));
+                Try(tex.Name, () =>
+                {
+                    if (mipDocument?.Resource is ResU.ResFile mipFile && mipFile.Textures.TryGetValue(tex.Name, out var mip))
+                    {
+                        try { return ToolboxActorTexture.Decode(tex, mipSource: mip); }
+                        catch (Exception ex) when (ex is not OutOfMemoryException)
+                        { warnings.Add($"Mipmaps {tex.Name}: {ex.Message}; using generated levels."); }
+                    }
+                    return ToolboxActorTexture.Decode(tex);
+                });
         }
         else if (Resource is ResS.ResFile nx)
         {
@@ -81,7 +117,7 @@ internal sealed class ToolboxBfresDocument
         }
         void Try(string name, Func<VisualModelTexture> decode)
         {
-            if (textures.ContainsKey(name)) return;
+            if (textures.ContainsKey(name) || only != null && !only.Contains(name)) return;
             try { textures[name] = decode(); }
             catch (Exception ex) { warnings.Add($"Texture {name}: {ex.GetType().Name}"); }
         }
@@ -102,7 +138,7 @@ internal sealed class ToolboxActorModel
 
     public ToolboxActorModel(ToolboxBfresDocument document, string name, Dictionary<string, VisualModelTexture> textures,
         IReadOnlyDictionary<(string Material, string Sampler), string>? textureOverrides = null, List<string>? warnings = null,
-        IReadOnlySet<string>? hiddenMaterials = null, bool compactOotVertices = true)
+        IReadOnlySet<string>? hiddenMaterials = null, bool compactOotVertices = true, IReadOnlySet<string>? hiddenBones = null)
     {
         dynamic model = document.Models.FirstOrDefault(m => (string)m.Name == name)
             ?? throw new InvalidDataException($"BFRES does not contain the referenced model '{name}'. Available: {string.Join(", ", document.Models.Select(m => (string)m.Name))}");
@@ -119,6 +155,7 @@ internal sealed class ToolboxActorModel
         foreach (dynamic shape in ToolboxBfresDocument.Items((object)model.Shapes))
         {
             if (hiddenMaterials?.Contains((string)materials[(int)shape.MaterialIndex].Name) == true) continue;
+            if (hiddenBones?.Contains(_bones[(int)shape.BoneIndex].Name) == true) continue;
             dynamic buffer = model.VertexBuffers[(int)shape.VertexBufferIndex];
             dynamic helper = document.IsSwitch
                 ? new ResS.Helpers.VertexBufferHelper((ResS.VertexBuffer)buffer)

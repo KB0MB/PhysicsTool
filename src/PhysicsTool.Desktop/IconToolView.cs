@@ -95,6 +95,7 @@ internal sealed partial class IconToolView : UserControl
         toolbar.Children.Add(Command("Open mod actor", () => BrowseActors(true)));
         var meshes = Command("Meshes", ShowCaptureMeshes); meshes.Name = "IconMeshes"; toolbar.Children.Add(meshes);
         _export = Command("Capture icon", Export); _export.Name = "CaptureIcon";
+        _compare = Command("Compare", CompareIcons); _compare.Name = "CompareIcon"; _compare.IsEnabled = false;
         ToolTip.SetTip(_export, "Save the current view in the selected icon format");
         _export.IsEnabled = false;
         _cancelExport.Click += (_, _) => _batchCancellation?.Cancel(); toolbar.Children.Add(_cancelExport);
@@ -105,10 +106,12 @@ internal sealed partial class IconToolView : UserControl
         _zoom.Name = "IconZoom"; _zoom.Width = 90; ToolTip.SetTip(_zoom, "Capture zoom (%)");
         toolbar.Children.Add(zoomOut); toolbar.Children.Add(_zoom); toolbar.Children.Add(new TextBlock { Text = "%", VerticalAlignment = VerticalAlignment.Center }); toolbar.Children.Add(zoomIn);
         _zoom.ValueChanged += (_, _) => { if (Surface != null) { Surface.ProjectionZoom = (float)(_zoom.Value ?? 100) / 100; Surface.RequestNextFrameRendering(); } };
-        var toolbarRow = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 12, Margin = new Thickness(0, 0, 0, 10) };
+        var toolbarRow = new Grid { ColumnDefinitions = new("*,Auto,Auto"), ColumnSpacing = 6, Margin = new Thickness(0, 0, 0, 10) };
         toolbarRow.Children.Add(toolbar);
         _export.VerticalAlignment = VerticalAlignment.Top;
-        Grid.SetColumn(_export, 1); toolbarRow.Children.Add(_export);
+        _compare.VerticalAlignment = VerticalAlignment.Top;
+        Grid.SetColumn(_compare, 1); toolbarRow.Children.Add(_compare);
+        Grid.SetColumn(_export, 2); toolbarRow.Children.Add(_export);
         DockPanel.SetDock(toolbarRow, Dock.Top); shell.Children.Add(toolbarRow);
         DockPanel.SetDock(_status, Dock.Bottom); _status.Margin = new Thickness(0, 8, 0, 0); shell.Children.Add(_status);
         var layout = new Grid { ColumnDefinitions = new("360,*"), ColumnSpacing = 14 };
@@ -199,7 +202,7 @@ internal sealed partial class IconToolView : UserControl
         ToolTip.SetTip(_auto, "Play _auto material animations, including glowing effects and scrolling textures");
         ToolTip.SetTip(_edges, "Screen-space edge highlights; an approximation, not the native game post-process");
         _edges.IsCheckedChanged += (_, _) => UpdatePreview();
-        _settings.Children.Add(Section("Game icon", _reference, false));
+        _settings.Children.Add(Section("Game icon", ReferencePanel(), false));
         sidebar.Children.Add(_settings);
         var scroll = new ScrollViewer { Content = sidebar, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
         layout.Children.Add(scroll);
@@ -217,6 +220,7 @@ internal sealed partial class IconToolView : UserControl
         }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         Grid.SetColumn(preview, 1); layout.Children.Add(preview);
         shell.Children.Add(layout); Content = shell;
+        ConfigureIconDrop();
         _search.TextChanged += (_, _) => Filter();
         _actors.DoubleTapped += async (_, _) => await LoadSelectedActor();
         _actors.KeyDown += async (_, e) => { if (e.Key == Avalonia.Input.Key.Enter) { e.Handled = true; await LoadSelectedActor(); } };
@@ -433,7 +437,7 @@ internal sealed partial class IconToolView : UserControl
     internal async Task LoadPathAsync(string path, string root, bool showErrors = false, bool preserveCapture = false)
     {
         if (Busy) return;
-        Busy = true; _settings.IsEnabled = false; _export.IsEnabled = false; _status.Text = "Loading " + System.IO.Path.GetFileName(path);
+        Busy = true; _settings.IsEnabled = false; _export.IsEnabled = false; UpdateCompareButton(); _status.Text = "Loading " + System.IO.Path.GetFileName(path);
         _character.IsEnabled = false;
         try
         {
@@ -484,12 +488,7 @@ internal sealed partial class IconToolView : UserControl
             _presets.SelectedItem = preserveSettings ? previousChoice ?? CurrentSettingsLabel :
                 matchingPreset ?? previousChoice ?? "Viewport";
             _updating = false;
-            _reference.Source = null; _referenceBitmap?.Dispose(); _referenceBitmap = null;
-            if (result.Reference is { } icon)
-            {
-                using var png = new MemoryStream(Encode(icon.Pixels, icon.Width, icon.Height, false));
-                _reference.Source = _referenceBitmap = new Bitmap(png);
-            }
+            SetReference(await Task.Run(()=>IconReference.ForDye(result,_selectedDye)),false,"Game icon: " + _selectedDye);
             if (preserveSettings)
             {
                 if (previousPose != null && result.ArmorPose is { } armorPose)
@@ -501,7 +500,7 @@ internal sealed partial class IconToolView : UserControl
             _status.Text = result.Name + (result.Warnings.Count > 0 ? " | " + string.Join("; ", result.Warnings.Distinct().Take(3)) : "");
         }
         catch (Exception ex) { _status.Text = ex.Message; if (showErrors) await ShowErrorAsync("Open actor", ex); }
-        finally { _updating = false; Busy = false; _character.IsEnabled = true; _settings.IsEnabled = Asset != null; _export.IsEnabled = Asset != null && Surface != null; }
+        finally { _updating = false; Busy = false; _character.IsEnabled = true; _settings.IsEnabled = Asset != null; _export.IsEnabled = Asset != null && Surface != null; UpdateCompareButton(); }
     }
     private void ApplyPreset()
     {
@@ -608,6 +607,8 @@ internal sealed partial class IconToolView : UserControl
     }
     internal async Task<byte[]> CapturePngAsync(int size)
     {
+        if (size is < 32 or > 2048) throw new ArgumentOutOfRangeException(nameof(size), "Icon size must be between 32 and 2048 pixels.");
+        int renderSize = checked(size * 2);
         Task settlement;
         do { settlement = Settlement; await settlement; } while (!ReferenceEquals(settlement, Settlement));
         if (Surface == null) throw new InvalidOperationException("No GPU renderer.");
@@ -616,7 +617,11 @@ internal sealed partial class IconToolView : UserControl
         void Failed(string message) => completion.TrySetException(new InvalidOperationException(message));
         void Receive(byte[] pixels, int width, int height)
         {
-            try { completion.TrySetResult(Encode(pixels, width, height, true)); }
+            try
+            {
+                if (width != renderSize || height != renderSize) throw new InvalidOperationException("Unexpected supersampled capture dimensions.");
+                completion.TrySetResult(Encode(pixels, width, height, true, size));
+            }
             catch (Exception ex) { completion.TrySetException(ex); }
         }
         Surface.FrameCaptured += Receive;
@@ -625,16 +630,20 @@ internal sealed partial class IconToolView : UserControl
         try
         {
             Surface.CaptureTransparentBackground = true;
-            Surface.CaptureResolution = size; Surface.CaptureNextFrame = true; Surface.RequestNextFrameRendering();
+            Surface.CaptureResolution = renderSize; Surface.CaptureNextFrame = true; Surface.RequestNextFrameRendering();
             return await completion.Task.WaitAsync(TimeSpan.FromSeconds(30));
         }
         finally { Surface.FrameCaptured -= Receive; Surface.RenderFailed -= Failed; Surface.CaptureResolution = null; Surface.CaptureNextFrame = false; Surface.CaptureTransparentBackground = previousTransparency; }
     }
-    internal static byte[] Encode(byte[] pixels, int width, int height, bool bottomUp)
+    internal static byte[] Encode(byte[] pixels, int width, int height, bool bottomUp, int? outputSize = null)
     {
         using var bitmap = new SKBitmap(width, height, SKColorType.Rgba8888, bottomUp ? SKAlphaType.Premul : SKAlphaType.Unpremul);
         for (int y = 0; y < height; y++) Marshal.Copy(pixels, y * width * 4, bitmap.GetPixels() + (bottomUp ? height - 1 - y : y) * bitmap.RowBytes, width * 4);
-        using var image = SKImage.FromBitmap(bitmap); using var png = image.Encode(SKEncodedImageFormat.Png, 100);
+        // Exact 2:1 bilinear reduction averages each 2x2 sample block. Keep
+        // premultiplied coverage until PNG encoding to avoid transparent fringes.
+        using var reduced = outputSize is { } size ? bitmap.Resize(new SKImageInfo(size, size, SKColorType.Rgba8888, bitmap.AlphaType), SKFilterQuality.Low)
+            ?? throw new InvalidOperationException("Could not downsample the icon.") : null;
+        using var image = SKImage.FromBitmap(reduced ?? bitmap); using var png = image.Encode(SKEncodedImageFormat.Png, 100);
         return png.ToArray();
     }
     private static NumericUpDown Number(decimal min, decimal max, decimal increment, decimal value = 0) => new() { Minimum = min, Maximum = max, Increment = increment, Value = value, FormatString = "0.###", HorizontalAlignment = HorizontalAlignment.Stretch, MinWidth = 75 };

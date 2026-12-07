@@ -36,7 +36,7 @@ internal sealed class IconDyeChecks : Application
                         Check(!view.GetVisualDescendants().OfType<ComboBox>().Any(c => c.Name == "IconCaptureSize"), "Size is still in the sidebar");
                         Check(!view.GetVisualDescendants().OfType<Button>().Any(b => b.Name == "CaptureIconDyes"), "Separate Capture dyes command remains");
                         var capture = view.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "CaptureIcon");
-                        Check(capture.Parent is Grid grid && Grid.GetColumn(capture) == 1 && grid.ColumnDefinitions.Count == 2, "Capture command is not in the right toolbar column");
+                        Check(capture.Parent is Grid grid && Grid.GetColumn(capture) == 2 && grid.ColumnDefinitions.Count == 3, "Capture command is not in the right toolbar column");
                         capture.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                         var dialog = lifetime.Windows.OfType<IconCaptureDialog>().Single();
                         var format = dialog.GetVisualDescendants().OfType<ComboBox>().Single(c => c.Name == "IconExportFormat");

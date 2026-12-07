@@ -13,10 +13,10 @@ internal sealed class BfresModelPose
     private IReadOnlyList<VisualModelBone>? _bones;
     public IReadOnlyList<VisualModelBone> Bones => _bones ??= Sample(null, null).Bones;
 
-    public BfresModelPose(string path)
+    public BfresModelPose(string path, ResourceCompressionGame? compressionGame = null)
     {
         _path = Path.GetFullPath(path);
-        var document = new ToolboxBfresDocument(new TotkResourceCompression().Decode(File.ReadAllBytes(_path), TotkResourceCompression.Roots(_path)), _path);
+        var document = new ToolboxBfresDocument(new TotkResourceCompression(compressionGame).Decode(File.ReadAllBytes(_path), TotkResourceCompression.Roots(_path)), _path, null, compressionGame);
         var textures = new Dictionary<string, VisualModelTexture>(StringComparer.Ordinal);
         document.ReadTextures(textures, _warnings);
         _embedded = textures.Count;

@@ -60,7 +60,7 @@ public sealed partial class MainWindow
         {
             try
             {
-                await LoadModelAsync(() => PortableModelImporter.LoadRig(modelPath), modelPath, exitActor: false);
+                await LoadModelAsync(() => PortableModelImporter.LoadRig(modelPath, ResourceCompressionGame.Oot), modelPath, exitActor: false);
                 if (!ReferenceEquals(Session, actorSession)) return;
                 var helpers = new List<OotHelperEvaluator>();
                 foreach (var asset in resources.Assets.Where(a => !a.IsCloth))
@@ -71,7 +71,7 @@ public sealed partial class MainWindow
                 if (resources.AnimationPaths.Count > 0)
                     await LoadAnimationsAsync(() => resources.AnimationPaths.SelectMany(path =>
                     {
-                        try { return ModelAnimationClip.Load(path, allowEmptyBfres: true); }
+                        try { return ModelAnimationClip.Load(path, allowEmptyBfres: true, ResourceCompressionGame.Oot); }
                         catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or NotSupportedException)
                         { notices.Add(System.IO.Path.GetFileName(path) + ": " + ex.Message); return Array.Empty<ModelAnimationClip>(); }
                     }).ToArray(), entry.Name);

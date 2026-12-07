@@ -6,7 +6,7 @@ namespace HKCLTool;
 
 internal sealed partial class BotwActorResources
 {
-    private readonly TotkResourceCompression _totkCompression = new();
+    private readonly TotkResourceCompression _totkCompression = new(ResourceCompressionGame.Totk);
     private Dictionary<string, byte[]>? _totkSharedParameters;
 
     private byte[]? ReadTotkParameter(string path)

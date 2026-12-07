@@ -11,6 +11,7 @@ public enum ModelDisplayMode { Textured, Wireframe, EdgedFaces }
 
 public sealed partial class PhysicsViewport : Control
 {
+    internal bool ShowModelSelectionBounds { get; set; } = true;
     public VisualModelData? Model { get; private set; }
     public HashSet<int> HiddenMeshes { get; } = new();
     public bool GpuReady { get; set; }
@@ -113,7 +114,7 @@ public sealed partial class PhysicsViewport : Control
     {
         if (Model == null || !GpuReady) context.FillRectangle(new SolidColorBrush(ViewportBackground), Bounds.WithX(0).WithY(0));
         else context.FillRectangle(Brushes.Transparent, Bounds.WithX(0).WithY(0));
-        if (ModelSelectionBounds is { } selection)
+        if (ShowModelSelectionBounds && ModelSelectionBounds is { } selection)
         {
             var corners = BoundsCorners(selection.Minimum, selection.Maximum).Select(Project).ToArray();
             var pen = new Pen(Brushes.Orange, 1.5);

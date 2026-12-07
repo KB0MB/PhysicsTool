@@ -20,6 +20,23 @@ internal sealed class IconDyes
     internal IReadOnlyList<IconDye> Choices => _choices;
     internal IconDye Default => _choices.FirstOrDefault(d => d.Frame == 0) ?? _choices.FirstOrDefault() ?? IconDye.Original;
 
+    internal static void LoadProjectAnimations(ToolboxBfresDocument document, BotwActorResources resources, string modelResource)
+    {
+        if (document.Resource is not ResS.ResFile model) return;
+        int separator = modelResource.IndexOf('.');
+        if (separator < 1) return;
+        string project = modelResource[..separator] + ".anim";
+        if (resources.ReadModel(project) is not {} bytes) return;
+        try
+        {
+            if (new ToolboxBfresDocument(bytes).Resource is not ResS.ResFile animations) return;
+            foreach (var animation in animations.MaterialAnims)
+                if (!model.MaterialAnims.Any(a => a.Name == animation.Name)) model.MaterialAnims.Add(animation);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+        { resources.Warnings.Add($"Dye animations {project}: {UserFacingExceptionFormatter.Format(ex)}"); }
+    }
+
     internal void Add(ToolboxBfresDocument document, string modelName, Dictionary<string, VisualModelTexture> textures,
         Dictionary<(string Material, string Sampler), string> appearance)
     {

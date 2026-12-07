@@ -35,7 +35,8 @@ public sealed partial class MainWindow
     public async Task LoadAnimationPathAsync(string path)
     {
         RequireBfres(path);
-        await LoadAnimationsAsync(() => ModelAnimationClip.Load(path), path);
+        var compressionGame = Session.Document.IsOot ? ResourceCompressionGame.Oot : ResourceCompressionGame.Totk;
+        await LoadAnimationsAsync(() => ModelAnimationClip.Load(path, false, compressionGame), path);
     }
     internal async Task LoadAnimationsAsync(Func<IReadOnlyList<ModelAnimationClip>> read, string path)
     {
@@ -178,12 +179,13 @@ public sealed partial class MainWindow
             {
                 _animationSource = source;
                 _animationPoseSolver = (!Session.Document.IsReadOnlyExternal || Session.Document.IsBphcl) && source.Bones.Count > 0
-                    ? new HkclPreviewSimulator(source) : null;
+                    ? Session.CreatePoseSimulator(source) : null;
             }
             var solver = _solver ?? _animationPoseSolver;
             var suppressed = source.Bones.Where(b => solver?.DrivenBoneIndices.Contains(b.Index) == true)
                 .Select(b => ModelAnimationClip.Normalize(b.Name)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var clean = EvaluateOotHelpers(rig.AnimationSkeleton(EditorClip, _editorFrame, suppressed));
+            var clean = EvaluateOotHelpers(rig.AnimationSkeleton(EditorClip, _editorFrame,
+                Session.Document.IsBphcl ? suppressed : null));
             if (solver != null)
             {
                 solver.SetInputBoneDeltas(EditorBoneDeltas(source, rig.Rest, clean));

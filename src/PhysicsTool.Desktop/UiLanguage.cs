@@ -12,21 +12,31 @@ namespace PhysicsTool.Desktop;
 
 internal sealed record LanguageChoice(string Code, string Name) { public override string ToString() => Name; }
 internal sealed record DesktopPreferences(string Language = "en", bool DarkTheme = true, int ViewportFps = 60,
-    HkclPlatform ConversionPlatform = HkclPlatform.WiiU, bool MaximizeOnStartup = false)
+    HkclPlatform ConversionPlatform = HkclPlatform.WiiU, bool MaximizeOnStartup = false, bool BotwMapPerformanceMode = false, bool HighlightModSections = false, bool HideShrines = false)
 {
     internal static string FilePath => AppDataPaths.SettingsFile("settings.json");
     internal static DesktopPreferences Load(string? path = null)
     {
         try
         {
-            var root = JsonNode.Parse(File.ReadAllText(path ?? FilePath));
+            var file = path ?? FilePath;
+            var root = File.Exists(file) ? JsonNode.Parse(File.ReadAllText(file)) : null;
             var language = root?["Language"]?.GetValue<string>() ?? "en";
             return new(UiLanguage.Languages.Any(l => l.Code == language) ? language : "en", root?["DarkTheme"]?.GetValue<bool>() ?? true,
                 (root?["ViewportFramesPerSecond"] ?? root?["AnimationFramesPerSecond"])?.GetValue<int>() == 30 ? 30 : 60,
                 root?["ConversionPlatform"]?.GetValue<string>() == "Switch" ? HkclPlatform.Switch : HkclPlatform.WiiU,
-                root?["MaximizeOnStartup"]?.GetValue<bool>() ?? false);
+                root?["MaximizeOnStartup"]?.GetValue<bool>() ?? false,
+                root?["BotwMapPerformanceMode"]?.GetValue<bool>() ?? LegacyMapMode(file),
+                root?["HighlightModSections"]?.GetValue<bool>() ?? false,
+                root?["HideShrines"]?.GetValue<bool>() ?? false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { return new(); }
+    }
+    private static bool LegacyMapMode(string settings)
+    {
+        string legacy = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(settings))!, "botw-map-performance.json");
+        try { return File.Exists(legacy) && JsonSerializer.Deserialize<bool>(File.ReadAllBytes(legacy)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return false; }
     }
     internal void Save(string? path = null)
     {
@@ -36,6 +46,9 @@ internal sealed record DesktopPreferences(string Language = "en", bool DarkTheme
         root.Remove("AnimationFramesPerSecond");
         root["ConversionPlatform"] = ConversionPlatform.ToString();
         root["MaximizeOnStartup"] = MaximizeOnStartup;
+        root["HighlightModSections"] = HighlightModSections;
+        root["HideShrines"] = HideShrines;
+        root["BotwMapPerformanceMode"] = BotwMapPerformanceMode;
         HKCLTool.AtomicFile.WriteAllBytes(file, JsonSerializer.SerializeToUtf8Bytes(root, new JsonSerializerOptions { WriteIndented = true }));
     }
 }

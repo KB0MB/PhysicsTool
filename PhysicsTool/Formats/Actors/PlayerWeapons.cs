@@ -21,6 +21,9 @@ internal sealed class PlayerWeaponCatalog
     public IReadOnlyList<PlayerWeaponEntry> Entries { get; }
     public bool SupportsArrowTypes { get; }
     public IReadOnlyList<PlayerArrowEntry> Arrows { get; }
+    internal IReadOnlySet<string>? AttachmentBones { get; set; }
+    internal bool CanAttach(PlayerWeaponKind kind, bool equipped) => CanAttach(PlayerWeaponParameters.Bone(kind, equipped));
+    internal bool CanAttach(string bone) => AttachmentBones == null || AttachmentBones.Contains(bone);
     public PlayerWeaponCatalog(BotwActorResources player, PlayerEquipmentSources? sources = null)
     {
         _sources = sources ?? new(player);

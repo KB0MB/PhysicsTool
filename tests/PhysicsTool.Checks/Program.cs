@@ -18,6 +18,39 @@ internal static class Program
     {
         try
         {
+            if(args.Length==3 && args[0]=="--botw-baked-move") { BotwBakedMoveChecks.Run(args[1],args[2]); return 0; }
+            if(args.Length==2 && args[0]=="--botw-dragon-preview") { BotwDragonPreviewChecks.Run(args[1]); return 0; }
+            if(args.Length==3 && args[0]=="--botw-placement-flags") { BotwPlacementFlagChecks.Run(args[1], args[2]); return 0; }
+            if(args.Length>=2 && args[0]=="--botw-map-artifacts") { BotwMapArtifactChecks.Run(args[1]); return 0; }
+            if (args.FirstOrDefault() == "--botw-field-material-check") { BotwFieldMaterialChecks.Run(args.Skip(1).ToArray()); return 0; }
+            if(args.Length==3 && args[0]=="--compression-dictionaries-export") { CompressionDictionaryChecks.Export(args[1],args[2]); return 0; }
+            if(args.Length>=1 && args[0]=="--compression-dictionaries-check") { CompressionDictionaryChecks.Run(args.Skip(1).ToArray()); return 0; }
+            if(args.Length>=2 && args[0]=="--npc-equipment-check")
+            {
+                AppBuilder.Configure<App>().UseSkia().WithInterFont().UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }).SetupWithoutStarting();
+                NpcEquipmentChecks.Run(args.Skip(1).ToArray());return 0;
+            }
+            if(args.Length>=5 && args[0]=="--zora-fin-bindings"){ZoraFinStudy.Bindings(args[1],args[2],args[3],args.Skip(4).ToArray());return 0;}
+            if(args.Length>=4 && args[0]=="--zora-fin-study"){ZoraFinStudy.Run(args[1],args[2],args[3]);return 0;}
+            if(args.Length>=4 && args[0]=="--zora-fin-squat"){ZoraFinSquat.Run(args[1],args[2],args[3]);return 0;}
+            if(args.Length>=4 && args[0]=="--zora-fin-cloth"){ZoraFinCloth.Run(args[1],args[2],args[3]);return 0;}
+            if(args.Length>=5 && args[0]=="--zora-fin-squat-gpu")
+            {
+                ZoraFinSquatGpu.Actor=args[1];ZoraFinSquatGpu.Animation=args[2];ZoraFinSquatGpu.Candidate=args[3];ZoraFinSquatGpu.Output=args[4];
+                AppBuilder.Configure<ZoraFinSquatGpu>().UsePlatformDetect().UsePhysicsToolRendering().WithInterFont().StartWithClassicDesktopLifetime([]);return ZoraFinSquatGpu.Result;
+            }
+            if (args.Length >= 2 && args[0] == "--botw-terrain") { BotwTerrainChecks.Run(args[1]); return 0; }
+            if (args.FirstOrDefault() == "--botw-map-pointer")
+            {
+                AppBuilder.Configure<App>().UseSkia().WithInterFont().UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }).SetupWithoutStarting();
+                BotwMapChecks.Selector(); return 0;
+            }
+            if (args.Length >= 2 && args[0] == "--botw-map") { BotwMapChecks.Run(args[1]); if (args.Length >= 4) BotwMapChecks.Native(args[2], args[3], args[1], args.Length > 4 ? args[4] : null); return 0; }
+            if (args.Length >= 4 && args[0] == "--botw-map-gpu")
+            {
+                BotwMapGpuChecks.Root=args[1]; BotwMapGpuChecks.Section=args[2]; BotwMapGpuChecks.Output=args[3]; Directory.CreateDirectory(args[3]);
+                AppBuilder.Configure<BotwMapGpuChecks>().UsePlatformDetect().UsePhysicsToolRendering().WithInterFont().StartWithClassicDesktopLifetime([]); return BotwMapGpuChecks.Result;
+            }
             if (args.Length == 3 && args[0] == "--icon-builtins-check") { IconCharacterBundleChecks.Verify(args[1], args[2]); return 0; }
             if (args.Length == 4 && args[0] == "--icon-character-bundle") { IconCharacterBundleChecks.Export(args[1], args[2], args[3]); return 0; }
             if (args.Length == 4 && args[0] == "--icon-builtin-export") { IconBuiltinPropsChecks.Export(args[1], args[2], args[3]); return 0; }
@@ -157,6 +190,13 @@ internal static class Program
                 AppBuilder.Configure<IconToolChecks>().UsePlatformDetect().UsePhysicsToolRendering().WithInterFont().StartWithClassicDesktopLifetime([]);
                 return IconToolChecks.Result;
             }
+            if (args.Length >= 3 && args[0] == "--icon-reference-gpu")
+            {
+                IconReferenceChecks.Root=args[1]; IconReferenceChecks.Output=args[2];
+                AppBuilder.Configure<IconReferenceChecks>().UsePlatformDetect().StartWithClassicDesktopLifetime([]);
+                return IconReferenceChecks.Result;
+            }
+            if (args.Length >= 2 && args[0] == "--totk-icon-dyes") { TotkIconDyeChecks.Run(args[1]); return 0; }
             if (args.Length >= 2 && args[0] == "--auto-materials") { AutoMaterialChecks.Run(args[1]); return 0; }
             if (args.Length >= 3 && args[0] == "--auto-materials-gpu")
             {
@@ -604,6 +644,7 @@ internal static class Program
                 return GpuChecks.Result;
             }
             var output = Path.GetFullPath(args.FirstOrDefault() ?? "artifacts/checks"); Directory.CreateDirectory(output);
+            CompressionDictionaryChecks.Run([]);
             BotwWindChecks.Run(output);
             ClothFbxChecks.Run(Path.Combine(output, "cloth-fbx"));
             ClothConversionAudit.Synthetic();
@@ -719,6 +760,9 @@ internal static class Program
             FileWorkflowChecks.Run(output);
             RagdollChecks.Run(output);
             CollisionChecks.Run(output);
+            BotwMapChecks.Run(Path.Combine(output, "botw-map"));
+            BotwTerrainChecks.Run(Path.Combine(output,"botw-terrain"));
+            BotwMapChecks.Ui();
             var duplicate = window.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, "Duplicate selected"));
             Require(duplicate.IsEnabled, "Overview duplicate disabled");
             duplicate.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));

@@ -44,7 +44,7 @@ internal sealed partial class IconToolView
             _updating = true; _dye.SelectedItem = _selectedDye; _updating = false;
             throw;
         }
-        finally { _pendingDye = null; _changingDye = false; Busy = false; }
+        finally { _pendingDye = null; _changingDye = false; Busy = false; UpdateCompareButton(); }
     }
 
     private void LockCaptureControls(bool locked)
@@ -55,6 +55,7 @@ internal sealed partial class IconToolView
         foreach (var control in _toolbar.Children)
             if (control != _cancelExport) control.IsEnabled = !locked;
         _export.IsEnabled = !locked && Asset != null && Surface != null;
+        UpdateCompareButton();
     }
 
     private async Task ApplyDyeAsync(IconDye dye, bool interactive = false)
@@ -64,6 +65,7 @@ internal sealed partial class IconToolView
         _viewport.FinishTransform(false);
         await Settlement;
         var asset = await Task.Run(() => build(dye));
+        var reference = interactive && !CustomReference ? await Task.Run(()=>IconReference.ForDye(asset,dye)) : null;
         // Pose controls remain usable while materials load. Rebind only after their latest settlement.
         while (true)
         {
@@ -75,6 +77,7 @@ internal sealed partial class IconToolView
         var adjusted = _adjustedModel == null ? null : asset.ArmorPose!.RebindMaterials(_adjustedModel);
         var settled = _settledModel == null ? null : asset.ArmorPose!.RebindMaterials(_settledModel);
         Asset = asset; _selectedDye = dye;
+        if(interactive && !CustomReference) SetReference(reference,false,"Game icon: " + dye);
         _adjustedModel = adjusted; _settledModel = settled;
         _updating = true; _dye.SelectedItem = dye; _updating = false;
         foreach (var material in asset.Materials) material.Sample(_materialTime);

@@ -93,6 +93,8 @@ internal sealed class BotwActorScene : IDisposable
             LoadModels(_outfitResources[i], visibility[i].HiddenBy(visibility.Where((_, n) => n != i)), progress, cancellation);
         _equipmentModelStart = _models.Count;
         _equipmentResourceStart = _exportResources.Count;
+        if (ArmorCatalog == null && WeaponCatalog != null)
+            WeaponCatalog.AttachmentBones = _models.SelectMany(m => m.RestPose.Bones).Select(b => b.Name).ToHashSet(StringComparer.Ordinal);
         LoadWeapons(progress, cancellation);
         for (var i = 0; i < _models.Count; i++)
         {
@@ -177,7 +179,13 @@ internal sealed class BotwActorScene : IDisposable
     private void PrepareOutfit(IReadOnlyDictionary<PlayerArmorSlot, string>? armor, CancellationToken cancellation)
     {
         _outfitResources.Add(Resources);
-        if (!PlayerArmorCatalog.Supports(Resources)) return;
+        if (!PlayerArmorCatalog.Supports(Resources))
+        {
+            if (Resources.ActorName.StartsWith("Npc_", StringComparison.OrdinalIgnoreCase) ||
+                Resources.ActorName.StartsWith("Dm_Npc_", StringComparison.OrdinalIgnoreCase))
+                WeaponCatalog = new(Resources);
+            return;
+        }
         ArmorCatalog = new(Resources);
         WeaponCatalog = new(Resources, ArmorCatalog.Sources);
         if (Resources.Models.Any(m => m.Model == "Link_RaulSkin"))
@@ -218,10 +226,12 @@ internal sealed class BotwActorScene : IDisposable
         foreach (var (kind, choice) in Weapons.OrderBy(p => p.Key))
         {
             var entry = WeaponCatalog.Find(kind, choice.Name);
+            if (!WeaponCatalog.CanAttach(kind, choice.Equipped))
+                throw new InvalidDataException($"{Resources.ActorName} has no attachment bone for this weapon state: {PlayerWeaponParameters.Bone(kind, choice.Equipped)}.");
             var resources = new BotwActorResources(entry.Path, Resources.Roots, entry.ArchiveEntry);
             var parameters = resources.ReadWeaponParameters(kind);
             Add(entry.Name, PlayerWeaponParameters.Bone(kind, choice.Equipped), parameters.Offset(choice.Equipped), resources, choice.Equipped);
-            if (!string.IsNullOrEmpty(parameters.Sheath))
+            if (!string.IsNullOrEmpty(parameters.Sheath) && WeaponCatalog.CanAttach("Pod_A"))
                 Add(parameters.Sheath, "Pod_A", parameters.Offset(false));
             if (kind != PlayerWeaponKind.Bow) continue;
             if (!string.IsNullOrEmpty(parameters.Quiver))
@@ -234,13 +244,13 @@ internal sealed class BotwActorScene : IDisposable
                     if (Resources.IsTotk)
                     {
                         var p = quiver.EquipmentParameters("SheathRef");
-                        Add(parameters.Quiver, p.TryGetValue("BindBoneName", out var bone) ? bone.GetString() : "Pod_B",
-                            PlayerWeaponParameters.Read(p).Offset(false), quiver);
+                        var bindBone = p.TryGetValue("BindBoneName", out var bone) ? bone.GetString() : "Pod_B";
+                        if (WeaponCatalog.CanAttach(bindBone)) Add(parameters.Quiver, bindBone, PlayerWeaponParameters.Read(p).Offset(false), quiver);
                     }
-                    else Add(parameters.Quiver, "Pod_B", quiver.ReadWeaponParameters(kind).Offset(false), quiver);
+                    else if (WeaponCatalog.CanAttach("Pod_B")) Add(parameters.Quiver, "Pod_B", quiver.ReadWeaponParameters(kind).Offset(false), quiver);
                 }
             }
-            if (choice.Equipped) Add(WeaponCatalog.ArrowActor(choice.Arrow), "Weapon_R", Matrix4x4.Identity, equipped: true);
+            if (choice.Equipped && WeaponCatalog.CanAttach("Weapon_R")) Add(WeaponCatalog.ArrowActor(choice.Arrow), "Weapon_R", Matrix4x4.Identity, equipped: true);
         }
     }
     private void LoadModels(BotwActorResources resources, IReadOnlySet<string> hiddenMaterials, IProgress<string>? progress, CancellationToken cancellation, bool? equipped = null)
@@ -477,8 +487,10 @@ internal sealed class BotwActorScene : IDisposable
         var overrides = new Dictionary<string, VisualBoneOverride>(StringComparer.OrdinalIgnoreCase);
         if (inputPose != null)
             foreach (var (name, pose) in inputPose)
-                if (!simulate || !_clothDriven.Contains(name)) overrides[name] = pose;
-        var clean = Skeleton(animation, frame, overrides, simulate);
+                overrides[name] = pose;
+        // Native cloth reads the animated transform set before writing its output
+        // bones. Rebuild that input independently; output ownership is not an input mask.
+        var clean = Skeleton(animation, frame, overrides, false);
         foreach (var service in _supports)
         {
             var evaluation = service.EvaluateSidecarPose(clean.Bones, RestModel.Bones, _supportGroups[service]);
@@ -486,7 +498,7 @@ internal sealed class BotwActorScene : IDisposable
             // cloth. Cloth overrides replace these only after the solve.
             foreach (var pose in SidecarPreviewEvaluator.BindDrivenPoses(evaluation, clean.Bones))
                 overrides[pose.Name] = new(pose.Name, pose.Position, pose.Rotation, pose.Scale);
-            if (evaluation.Poses.Any(p => p.IsDriven)) clean = Skeleton(animation, frame, overrides, simulate);
+            if (evaluation.Poses.Any(p => p.IsDriven)) clean = Skeleton(animation, frame, overrides, false);
         }
         // Both games use the visible animated pose when simulation is off. During
         // simulation, clean contains input animation/helpers but no cloth feedback.

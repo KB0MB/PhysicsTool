@@ -773,7 +773,7 @@ namespace Toolbox.Library
                             mipSpliceSize = (int)MipSurfInfo.sliceSize;
                         }
 
-                        Console.WriteLine($"arrayLevel {arrayLevel} mipOffset " + mipOffset);
+                        System.Diagnostics.Debug.WriteLine($"arrayLevel {arrayLevel} mipOffset " + mipOffset);
                         if (GetLevel)
                         {
                             Array.Copy(tex.mipData, 0, mipdata, 0, tex.mipData.Length);
@@ -975,11 +975,25 @@ namespace Toolbox.Library
             return swizzleSurf(width, height, depth, format_, aa, use, tileMode, swizzle_, pitch, bpp, slice, sample, data, 1);
         }
 
+        // FTEX array mip offsets address whole levels, not per-slice mip chains.
+        public static byte[] DecodeArrayLevel(GX2Surface tex, int slice, int level)
+        {
+            var info = getSurfaceInfo((GX2SurfaceFormat)tex.format, tex.width, tex.height, tex.depth, tex.dim, tex.tileMode, tex.aa, level);
+            uint width = Math.Max(1u, tex.width >> level), height = Math.Max(1u, tex.height >> level);
+            uint block = IsFormatBCN((GX2SurfaceFormat)tex.format) ? 4u : 1u;
+            var data = level == 0 ? tex.data : tex.mipData;
+            uint offset = level <= 1 ? 0u : tex.mipOffset[level - 1];
+            int size = checked((int)(DIV_ROUND_UP(width,block) * DIV_ROUND_UP(height,block) * (info.bpp / 8)));
+            return swizzleSurf(width, height, info.depth, tex.format, tex.aa, tex.use, info.tileMode,
+                level != 0 && tex.mip_swizzle != 0 ? tex.mip_swizzle : tex.swizzle,
+                info.pitch, info.bpp, (uint)slice, 0, data, 0, offset, size, info.height);
+        }
+
         private static byte[] swizzleSurf(uint width, uint height, uint depth, uint format, uint aa, uint use, uint tileMode, uint swizzle_,
-                uint pitch, uint bitsPerPixel, uint slice, uint sample, byte[] data, int swizzle)
+                uint pitch, uint bitsPerPixel, uint slice, uint sample, byte[] data, int swizzle, uint baseOffset = 0, int outputSize = -1, uint paddedHeight = 0)
         {
             uint bytesPerPixel = bitsPerPixel / 8;
-            byte[] result = new byte[data.Length];
+            byte[] result = new byte[outputSize < 0 ? data.Length : outputSize];
 
             uint pipeSwizzle, bankSwizzle, pos_;
             ulong pos;
@@ -999,6 +1013,7 @@ namespace Toolbox.Library
             }
 
             tileMode = GX2TileModeToAddrTileMode(tileMode);
+            uint addressHeight = paddedHeight == 0 ? height : paddedHeight;
 
             bool IsDepth = (use & 4) != 0;
             uint numSamples = (uint)(1 << (int)aa);
@@ -1009,19 +1024,22 @@ namespace Toolbox.Library
                 {
                     if (tileMode == 0 || tileMode == 1)
                     {
-                        pos = computeSurfaceAddrFromCoordLinear((uint)x, (uint)y, slice, sample, bytesPerPixel, pitch, height, depth);
+                        pos = computeSurfaceAddrFromCoordLinear((uint)x, (uint)y, slice, sample, bytesPerPixel, pitch, addressHeight, depth);
                     }
                     else if (tileMode == 2 || tileMode == 3)
                     {
-                        pos = computeSurfaceAddrFromCoordMicroTiled((uint)x, (uint)y, slice, bitsPerPixel, pitch, height, (AddrTileMode)tileMode, IsDepth);
+                        pos = computeSurfaceAddrFromCoordMicroTiled((uint)x, (uint)y, slice, bitsPerPixel, pitch, addressHeight, (AddrTileMode)tileMode, IsDepth);
                     }
                     else
                     {
-                        pos = computeSurfaceAddrFromCoordMacroTiled((uint)x, (uint)y, slice, sample, bitsPerPixel, pitch, height, numSamples, (AddrTileMode)tileMode, IsDepth, pipeSwizzle, bankSwizzle);
+                        pos = computeSurfaceAddrFromCoordMacroTiled((uint)x, (uint)y, slice, sample, bitsPerPixel, pitch, addressHeight, numSamples, (AddrTileMode)tileMode, IsDepth, pipeSwizzle, bankSwizzle);
                     }
 
 
                     pos_ = (uint)(y * width + x) * bytesPerPixel;
+                    pos += baseOffset;
+                    if (outputSize >= 0 && pos + bytesPerPixel > (ulong)data.Length)
+                        throw new System.IO.InvalidDataException("Truncated GX2 array level.");
 
                     if (pos_ + bytesPerPixel <= data.Length && pos + bytesPerPixel <= (ulong)data.Length)
                     {
@@ -1647,7 +1665,7 @@ namespace Toolbox.Library
             uint bpp = pIn.bpp;
             uint numSamples = Math.Max(1, pIn.numSamples);
             uint pitch = pIn.width;
-            Console.WriteLine("ComputeSurfaceInfoEx pitch " + pitch);
+            System.Diagnostics.Debug.WriteLine("ComputeSurfaceInfoEx pitch " + pitch);
             uint height = pIn.height;
             uint numSlices = pIn.numSlices;
             uint mipLevel = pIn.mipLevel;
@@ -1694,12 +1712,12 @@ namespace Toolbox.Library
 
             flags.value = pIn.flags.value;
 
-            Console.WriteLine("padDims " + padDims);
+            System.Diagnostics.Debug.WriteLine("padDims " + padDims);
 
             if ((((flags.value >> 4) & 1) != 0) && (mipLevel == 0))
                 padDims = 2;
 
-            Console.WriteLine("padDims " + padDims);
+            System.Diagnostics.Debug.WriteLine("padDims " + padDims);
 
             if (((flags.value >> 6) & 1) != 0)
                 tileMode = convertToNonBankSwappedMode((AddrTileMode)tileMode);
@@ -2141,11 +2159,11 @@ namespace Toolbox.Library
             pNumSlicesOut = expNumSlices;
             pSurfSize = (expHeight * expPitch * expNumSlices * bpp * numSamples + 7) / 8;
 
-            Console.WriteLine("pSurfSize " + pSurfSize);
-            Console.WriteLine("expHeight " + expHeight);
-            Console.WriteLine("expPitch " + expPitch);
-            Console.WriteLine("expNumSlices " + expNumSlices);
-            Console.WriteLine("numSamples " + numSamples);
+            System.Diagnostics.Debug.WriteLine("pSurfSize " + pSurfSize);
+            System.Diagnostics.Debug.WriteLine("expHeight " + expHeight);
+            System.Diagnostics.Debug.WriteLine("expPitch " + expPitch);
+            System.Diagnostics.Debug.WriteLine("expNumSlices " + expNumSlices);
+            System.Diagnostics.Debug.WriteLine("numSamples " + numSamples);
 
             pTileModeOut = expTileMode;
             pBaseAlign = baseAlign;

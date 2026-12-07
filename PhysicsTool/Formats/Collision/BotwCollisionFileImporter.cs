@@ -10,11 +10,24 @@ internal static class BotwCollisionFileImporter
     private static readonly byte[] HavokMagic = [0x57, 0xe0, 0xe0, 0x57, 0x10, 0xc0, 0xc0, 0x10];
 
     public static IReadOnlyList<BotwCollisionMesh> Import(string path, string? actorEntry = null)
+        => ImportWithPlatform(path, actorEntry).Meshes;
+
+    internal static (IReadOnlyList<BotwCollisionMesh> Meshes, BotwCollisionPlatform Platform) ImportWithPlatform(string path, string? actorEntry = null)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             throw new FileNotFoundException("The collision file could not be found.", path);
 
         var meshes = new List<BotwCollisionMesh>();
+        BotwCollisionPlatform? platform = null;
+        void Read(byte[] bytes, string name)
+        {
+            if (bytes.AsSpan().StartsWith("Yaz0"u8)) bytes = BotwYaz0.Decode(bytes);
+            var data = FindCollisionPackfile(bytes);
+            var detected = Platform(data);
+            if (platform.HasValue && platform != detected) throw new InvalidDataException("Actor collision files use mixed platform layouts.");
+            platform = detected;
+            ImportHavok(data, name, meshes);
+        }
         if (actorEntry != null || Path.GetExtension(path).Equals(".sbactorpack", StringComparison.OrdinalIgnoreCase))
         {
             var archive = OpenActorArchive(path, actorEntry);
@@ -24,19 +37,16 @@ internal static class BotwCollisionFileImporter
             if (entries.Length == 0)
                 throw new InvalidDataException("The actor pack contains no HKRB collision files.");
             foreach (var entry in entries)
-                ImportHavok(archive.Read(entry).ToArray(), Path.GetFileNameWithoutExtension(entry.Name), meshes);
+                Read(archive.Read(entry).ToArray(), Path.GetFileNameWithoutExtension(entry.Name));
         }
         else
         {
-            var data = File.ReadAllBytes(path);
-            if (data.AsSpan().StartsWith("Yaz0"u8))
-                data = BotwYaz0.Decode(data);
-            ImportHavok(FindCollisionPackfile(data), Path.GetFileNameWithoutExtension(path), meshes);
+            Read(File.ReadAllBytes(path), Path.GetFileNameWithoutExtension(path));
         }
 
         if (meshes.Count == 0)
             throw new InvalidDataException("The collision file contains no supported shape geometry.");
-        return meshes;
+        return (meshes, platform!.Value);
     }
 
     private static BotwSarcArchive OpenActorArchive(string path, string? actorEntry)
@@ -60,7 +70,11 @@ internal static class BotwCollisionFileImporter
         }
         else data = File.ReadAllBytes(path);
         if (data.AsSpan().StartsWith("Yaz0"u8)) data = BotwYaz0.Decode(data);
-        var header = FindCollisionPackfile(data);
+        return Platform(FindCollisionPackfile(data));
+    }
+
+    private static BotwCollisionPlatform Platform(byte[] header)
+    {
         if (header.Length >= 20 && header[16] == 4 && header[17] == 0) return BotwCollisionPlatform.WiiU;
         if (header.Length >= 20 && header[16] == 8 && header[17] != 0) return BotwCollisionPlatform.Switch;
         throw new InvalidDataException("Unsupported collision platform layout.");
@@ -68,17 +82,12 @@ internal static class BotwCollisionFileImporter
 
     private static byte[] FindCollisionPackfile(byte[] data)
     {
-        var offsets = new List<int>();
-        for (var offset = 0; offset <= data.Length - HavokMagic.Length; offset++)
-        {
-            if (data.AsSpan(offset, HavokMagic.Length).SequenceEqual(HavokMagic))
-                offsets.Add(offset);
-        }
-        if (offsets.Count == 0)
+        int offset = data.AsSpan().LastIndexOf(HavokMagic);
+        if (offset < 0)
             throw new InvalidDataException("The file contains no BotW Havok packfile.");
         // HKSC stores its StaticCompoundInfo packfile first and its renderable
         // rigid-body graph second. A standalone HKRB has only one header.
-        return data[offsets[^1]..];
+        return offset == 0 ? data : data[offset..];
     }
 
     private static void ImportHavok(byte[] data, string prefix, List<BotwCollisionMesh> meshes)

@@ -28,9 +28,51 @@ public sealed class ModelGlControl : OpenGlControlBase
     internal System.Numerics.Vector3? FixedViewDirection { get; set; }
     internal float DirectIntensity { get; set; } = 1;
     internal float AmbientIntensity { get; set; } = 1;
+    internal float EmissionIntensity { get; set; } = 1f;
     internal float Brightness { get; set; } = 3;
     internal BotwLightingEnvironment? LightingEnvironment { get; set; }
     internal bool CastShadows { get; set; }
+    internal bool FieldEnvironment { get; set; }
+    private bool _performanceMode;
+    internal bool PerformanceMode
+    {
+        get => _performanceMode;
+        set
+        {
+            if (_performanceMode == value) return;
+            _performanceMode = value;
+            _framePending = true;
+            if (IsLoaded) { _frameTimer.Start(); RequestNextFrameRendering(); }
+        }
+    }
+    internal bool ShowSky { get; set; } = true;
+    internal HKCLTool.VisualModelTexture? SunTexture { get; set; }
+    internal float? FieldTimeOverride { get; set; }
+    internal Action<double>? SampleMaterials { get; set; }
+    private TaskCompletionSource? _mapPreparation;
+    private IProgress<string>? _preparationProgress;
+    internal bool PreparingMap => _mapPreparation != null;
+    internal int PreparedMeshes => _renderer?.PreparedMeshes ?? 0;
+    internal int CompiledMapVariants => _renderer?.CompiledMapVariants ?? 0;
+    internal long MeshUploadCount => _renderer?.MeshUploadCount ?? 0;
+    internal long MeshReleaseCount => _renderer?.MeshReleaseCount ?? 0;
+    internal long TextureUploadCount => _renderer?.TextureUploadCount ?? 0;
+    internal Task PrepareMapAsync(IProgress<string> progress, CancellationToken cancellation) => WaitForMapFrameAsync(progress, cancellation);
+    internal Task WaitForMapUpdateAsync(CancellationToken cancellation) => WaitForMapFrameAsync(null, cancellation);
+    private async Task WaitForMapFrameAsync(IProgress<string>? progress, CancellationToken cancellation)
+    {
+        // This is a frame-completion waiter only. It never sets the renderer's
+        // upload/warm-up flags, so placement updates retain the incremental path.
+        _mapPreparation?.TrySetCanceled();
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _mapPreparation = completion; _preparationProgress = progress;
+        _framePending = true; _frameTimer.Start(); RequestNextFrameRendering();
+        try { await completion.Task.WaitAsync(cancellation); }
+        finally
+        {
+            if (ReferenceEquals(_mapPreparation, completion)) { _mapPreparation = null; _preparationProgress = null; }
+        }
+    }
     internal float ProjectionZoom { get; set; } = 1;
     internal int? CaptureResolution { get; set; }
     internal int LastVisibleMeshes => _renderer?.LastVisibleMeshes ?? 0;
@@ -44,11 +86,13 @@ public sealed class ModelGlControl : OpenGlControlBase
         view.CameraChanged += () => { _framePending = true; if (!_frameTimer.IsEnabled) _frameTimer.Start(); };
         _frameTimer.Tick += (_, _) =>
         {
-            if (!_framePending) { _frameTimer.Stop(); return; }
+            bool water = IsEffectivelyVisible && (!PerformanceMode && (_renderer?.HasVisibleWater == true || SampleMaterials != null || _view.Model?.SampleMapPose != null) || PreparingMap || _renderer?.IsPreparing == true);
+            if (!_framePending && !water) { _frameTimer.Stop(); return; }
             _framePending = false;
             RequestNextFrameRendering();
         };
         DetachedFromVisualTree += (_, _) => { _frameTimer.Stop(); _framePending = false; };
+        AttachedToVisualTree += (_, _) => { _framePending=true;_frameTimer.Start(); };
     }
     protected override void OnOpenGlInit(GlInterface gl)
     {
@@ -71,11 +115,36 @@ public sealed class ModelGlControl : OpenGlControlBase
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var zoom = float.IsFinite(ProjectionZoom) ? Math.Clamp(ProjectionZoom, .25f, 4) : 1;
             var camera = (FixedCamera ?? _view.CameraMatrix) * System.Numerics.Matrix4x4.CreateScale(zoom, zoom, 1);
+            if (_renderer.PerformanceMode != PerformanceMode)
+            {
+                _renderer.Dispose();
+                _renderer = new ModelGlRenderer(_gl, gl.Version?.Contains("OpenGL ES", StringComparison.Ordinal) == true) { PerformanceMode = PerformanceMode };
+            }
+            _renderer.FieldTimeOverride=FieldTimeOverride;
+            _renderer.FieldEnvironment=FieldEnvironment;
+            _renderer.SelectedActors=FieldEnvironment ? _view.Selected : null;
+            _renderer.EmissionIntensity=EmissionIntensity;
+            _renderer.ShowSky=ShowSky;
+            _renderer.SunTexture=SunTexture;
+            if (!PerformanceMode) SampleMaterials?.Invoke(FieldTimeOverride ?? System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency % 4096);
             void Draw(int w, int h, bool transparent) => _renderer.Draw(_view.Model, _view.HiddenMeshes, camera,
                 FixedViewDirection ?? _view.ViewDirection, w, h, transparent || _view.FlyNavigation ? null : _view.GridLines,
                 transparent ? System.Numerics.Vector3.Zero : new System.Numerics.Vector3(background.R / 255f, background.G / 255f, background.B / 255f),
-                _view.ShowEmission, _view.DisplayMode, _view.FlyNavigation, KeyLightDirection, CameraPosition, transparent ? 0 : 1, DirectIntensity, AmbientIntensity, Brightness, LightingEnvironment, CastShadows);
+                _view.ShowEmission, _view.DisplayMode, _view.FlyNavigation, KeyLightDirection, CameraPosition ?? (_view.FlyNavigation ? _view.FlyPosition : null), transparent ? 0 : 1, DirectIntensity, AmbientIntensity, Brightness, LightingEnvironment, CastShadows,
+                _view.FlyNavigation ? System.Numerics.Matrix4x4.CreateTranslation(-_view.FlyPosition)*_view.Rotation : null,
+                _view.FlyNavigation && FixedCamera == null ? _view.FlyProjection * System.Numerics.Matrix4x4.CreateScale(zoom, zoom, 1) : null);
             Draw(width, height, false);
+            if (_renderer.IsPreparing)
+            {
+                _preparationProgress?.Report(_renderer.PreparationStatus);
+                // Keep all warm-up draws off screen. Never present an old or
+                // partially prepared section while the loading status is active.
+                _gl.BindFramebuffer(FramebufferTarget.Framebuffer, (uint)fb);
+                _gl.ClearColor(background.R / 255f, background.G / 255f, background.B / 255f, 1);
+                _gl.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+                Dispatcher.UIThread.Post(() => { _framePending = true; _frameTimer.Start(); }, DispatcherPriority.Background);
+                return;
+            }
             SceneRenderTarget ProcessEdges(SceneRenderTarget target, int w, int h) =>
                 (_edges ??= new(_gl, gl.Version?.Contains("OpenGL ES") == true)).Apply(target, w, h, camera,
                     _view.Model is { } model ? System.Numerics.Vector3.Distance(model.BoundsMinimum, model.BoundsMaximum) : 1,
@@ -83,10 +152,13 @@ public sealed class ModelGlControl : OpenGlControlBase
             if (separateDepth) (EdgeHighlights ? ProcessEdges(_sceneTarget!, width, height) : _sceneTarget!).Present((uint)fb);
             LastRenderMilliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             RenderedFrames++;
+            _mapPreparation?.TrySetResult();
             if (!_view.GpuReady) Dispatcher.UIThread.Post(() => { _view.GpuReady = true; _view.InvalidateVisual(); });
             if (CaptureNextFrame)
             {
-                using var exportTarget = CaptureTransparentBackground || CaptureResolution.HasValue || separateDepth ? new SceneRenderTarget(_gl) : null;
+                using var exportTarget = CaptureTransparentBackground || CaptureResolution.HasValue || separateDepth && !FieldEnvironment ? new SceneRenderTarget(_gl) : null;
+                if (exportTarget == null && separateDepth && !EdgeHighlights)
+                    _sceneTarget!.Bind(width,height);
                 if (exportTarget != null)
                 {
                     if (CaptureResolution.HasValue) width = height = Math.Clamp(CaptureResolution.Value, 32, 4096);
@@ -105,6 +177,7 @@ public sealed class ModelGlControl : OpenGlControlBase
     private void Fail(string message)
     {
         _failed = true; Failure = message;
+        _mapPreparation?.TrySetException(new InvalidOperationException(message));
         Dispatcher.UIThread.Post(() => { _view.GpuReady = false; _view.InvalidateVisual(); RenderFailed?.Invoke(message); });
     }
 }

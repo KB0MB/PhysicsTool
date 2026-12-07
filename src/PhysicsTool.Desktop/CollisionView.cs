@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
@@ -19,7 +20,7 @@ internal sealed class CollisionView : UserControl
     private readonly NumericUpDown[] _offset = [Number("CollisionX", 0), Number("CollisionY", 0), Number("CollisionZ", 0)];
     private readonly TextBox _bodyName = new() { Text = "RigidBody_0" };
     private readonly CheckBox _compress = new() { Content = "Yaz0 compression (.shksc)" };
-    private readonly StackPanel _meshRows = new() { Spacing = 8 };
+    private readonly ListBox _meshRows = new();
     private readonly TextBlock _source = new() { Text = "No source", TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock _summary = new() { Text = "No collision loaded", TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _status = new() { Name = "CollisionStatus", Text = "Ready", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 6) };
@@ -86,10 +87,10 @@ internal sealed class CollisionView : UserControl
         transform.Children.Add(Field("Offset", offset)); _bodyField = Field("Rigid body name", _bodyName); transform.Children.Add(_bodyField); transform.Children.Add(_compress);
         _meshRows.Margin = new Thickness(0, 8, 0, 0);
         inputs.Children.Add(new TabControl { Name = "CollisionOptions", ItemsSource = new[] {
-            new TabItem { Header = "Meshes", FontSize = 14, Content = new ScrollViewer { Content = _meshRows } },
+            new TabItem { Header = "Meshes", FontSize = 14, Content = _meshRows },
             new TabItem { Header = "Transform", FontSize = 14, Content = new ScrollViewer { Content = transform } } } });
         right.Children.Add(inputs); Grid.SetColumn(right, 2); split.Children.Add(right); shell.Children.Add(split); Content = shell;
-        _target.SelectionChanged += (_, _) => { UpdateTarget(); InvalidatePreview(); PopulateMeshes(); };
+        _target.SelectionChanged += (_, _) => { if (_updating) return; UpdateTarget(); InvalidatePreview(); PopulateMeshes(); };
         _coordinates.SelectionChanged += (_, _) => InvalidatePreview(); _scale.ValueChanged += (_, _) => InvalidatePreview();
         foreach (var number in _offset) number.ValueChanged += (_, _) => InvalidatePreview();
         _compress.IsCheckedChanged += (_, _) => InvalidatePreview(); _bodyName.TextChanged += (_, _) => InvalidatePreview();
@@ -154,8 +155,11 @@ internal sealed class CollisionView : UserControl
         {
             var extension = Path.GetExtension(path).ToLowerInvariant();
             var polytope = extension is ".bgyml" or ".yaml" or ".yml";
-            var meshes = await Task.Run(() => model ? ImportModel(path) : polytope ? TotkPolytopeImporter.Import(path) : BotwCollisionFileImporter.Import(path, actorEntry));
-            var switchSource = !model && !polytope && await Task.Run(() => BotwCollisionFileImporter.DetectPlatform(path, actorEntry)) == BotwCollisionPlatform.Switch;
+            var loaded = await Task.Run(() => model ? (ImportModel(path), BotwCollisionPlatform.WiiU)
+                : polytope ? (TotkPolytopeImporter.Import(path), BotwCollisionPlatform.WiiU)
+                : BotwCollisionFileImporter.ImportWithPlatform(path, actorEntry));
+            var meshes = loaded.Item1;
+            var switchSource = !model && !polytope && loaded.Item2 == BotwCollisionPlatform.Switch;
             _updating = true;
             try
             {
@@ -179,13 +183,15 @@ internal sealed class CollisionView : UserControl
     }
     private void PopulateMeshes()
     {
-        _meshRows.Children.Clear();
-        foreach (var mesh in _meshes)
+        bool polytope = _target.SelectedIndex == 3;
+        _meshRows.ItemsSource = null;
+        _meshRows.ItemTemplate = new FuncDataTemplate<BotwCollisionMesh>((mesh, _) =>
         {
+            if (mesh == null) return new TextBlock();
             var row = new StackPanel { Spacing = 4 };
             var check = new CheckBox { IsChecked = mesh.Included, Content = new TextBlock { Text = $"{mesh.Name} ({mesh.TriangleCount:N0} triangles)", TextWrapping = TextWrapping.Wrap } };
             check.IsCheckedChanged += (_, _) => { mesh.Included = check.IsChecked == true; InvalidatePreview(); }; row.Children.Add(check);
-            if (_target.SelectedIndex == 3)
+            if (polytope)
             {
                 var material = new TextBox { Text = mesh.Material, Watermark = "Material preset" }; ToolTip.SetTip(material, "TotK material preset names, comma-separated. Names are preserved verbatim.");
                 material.TextChanged += (_, _) => { mesh.Material = material.Text ?? ""; InvalidatePreview(); }; row.Children.Add(material);
@@ -196,15 +202,17 @@ internal sealed class CollisionView : UserControl
                 ToolTip.SetTip(material, "BotW surface material. New meshes default to Wood.");
                 material.SelectionChanged += (_, _) => { if (material.SelectedItem is string value) { mesh.Material = value; InvalidatePreview(); } }; row.Children.Add(material);
             }
-            _meshRows.Children.Add(row);
-        }
+            return row;
+        });
+        _meshRows.ItemsSource = _meshes;
     }
     internal Task PrepareAsync() => Work("Building collision preview...", PrepareCore);
     private async Task PrepareCore()
     {
         _prepared = null; _preparedSettings = null; _view.SetModel(null);
-        var settings = Settings(); var source = CollisionWorkflow.Snapshot(_meshes);
-        var preview = await Task.Run(() => CollisionWorkflow.Prepare(source, settings));
+        var settings = Settings();
+        // Inputs stay disabled throughout Work; Prepare owns the output arrays.
+        var preview = await Task.Run(() => CollisionWorkflow.Prepare(_meshes, settings));
         var model = await Task.Run(() => BotwCollisionVisualModel.Create(preview.Meshes, _path));
         _prepared = preview; _preparedSettings = settings; _view.SetModel(model);
         _editor.IsVisible = true;

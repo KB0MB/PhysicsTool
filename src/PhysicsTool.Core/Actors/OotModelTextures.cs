@@ -11,7 +11,7 @@ internal static class OotModelTextures
         if (document.Resource is not Res.ResFile resource || !resource.Models.Any(m => m.Materials.Any(ToolboxOotMaterial.IsOot))) return;
         var root = TotkResourceCompression.Roots(path).FirstOrDefault(r => Directory.Exists(Path.Combine(r, "Tex")));
         if (root == null) { warnings.Add("OoT textures: keep the model's Model and Tex folders together."); return; }
-        var compression = new TotkResourceCompression();
+        var compression = new TotkResourceCompression(ResourceCompressionGame.Oot);
         var aliases = new Dictionary<string, string>(StringComparer.Ordinal);
         var files = new Dictionary<string, string>(StringComparer.Ordinal);
         var names = resource.Models.SelectMany(m => m.Materials).SelectMany(m => m.TextureRefs).Distinct().ToArray();

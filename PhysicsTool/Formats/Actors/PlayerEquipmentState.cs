@@ -45,7 +45,7 @@ internal sealed class PlayerEquipmentState
                 if (source != null) { Animation = new(source, resource); Frame = Math.Clamp(track.Frame, 0, Animation.FrameCount); }
             }
             if (track.Type == 62 && !ToolboxAutoMaterialAnimation.IsAutomatic(track.Clip)) _materials.Add((document, track.Clip, track.Frame));
-            if (track.Type == 39) ReadVisibility(document, track);
+            if (track.Type == 39) ReadVisibility(document, track, HiddenMaterials);
         }
     }
 
@@ -81,7 +81,7 @@ internal sealed class PlayerEquipmentState
         return (float)((stateFrame - ArrowEffect.Binding.StartFrame) * 60 / _arrowOpen.FramesPerSecond);
     }
 
-    private void ReadVisibility(ToolboxBfresDocument document, PlayerStateTrack state)
+    internal static void ReadVisibility(ToolboxBfresDocument document, PlayerStateTrack state, HashSet<string> hidden)
     {
         if (document.Resource is Syroot.NintenTools.NSW.Bfres.ResFile nx)
         {
@@ -97,7 +97,7 @@ internal sealed class PlayerEquipmentState
                 }
                 else if (track.VisualConstantIndex != ushort.MaxValue)
                     visible = (uint)track.Constants[track.VisualConstantIndex].Value != 0;
-                if (visible == false) HiddenMaterials.Add(track.Name);
+                if (visible == false) hidden.Add(track.Name);
             }
         }
         else if (document.Resource is Syroot.NintenTools.Bfres.ResFile wii)
@@ -108,18 +108,18 @@ internal sealed class PlayerEquipmentState
             {
                 var curve = anim.Curves.FirstOrDefault(c => c.AnimDataOffset == i);
                 bool visible = curve == null ? anim.BaseDataList[i] : BooleanCurve(curve, state.Frame);
-                if (!visible) HiddenMaterials.Add(anim.Names[i]);
+                if (!visible) hidden.Add(anim.Names[i]);
             }
         }
     }
 
-    private static bool BooleanCurve(dynamic curve, double frame)
+    internal static bool BooleanCurve(dynamic curve, double frame)
     {
         float[] frames = curve.Frames;
         if (frames.Length == 0) throw new InvalidDataException("Equipment visibility curve has no keys.");
         int index = Array.BinarySearch(frames, (float)frame);
         if (index < 0) index = Math.Max(0, ~index - 1);
-        if (((object)curve).GetType().GetProperty("KeyStepBoolData")?.GetValue(curve) is bool[] values)
+        if (((object)curve).GetType().GetProperty("KeyStepBoolData")?.GetValue(curve) is bool[] values && index < values.Length)
             return values[index];
         float[,] keys = curve.Keys;
         return (((uint)keys[index / 32, 0] >> (index % 32)) & 1) != 0;

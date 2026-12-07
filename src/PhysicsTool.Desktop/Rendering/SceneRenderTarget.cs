@@ -7,14 +7,15 @@ namespace PhysicsTool.Desktop.Rendering;
 internal sealed class SceneRenderTarget(GL gl) : IDisposable
 {
     private uint _framebuffer, _color, _depth;
+    private bool _fullPrecision;
     private int _width, _height;
-    private bool _sampleable;
+    private bool _sampleable, _hdr;
     internal uint ColorTexture => _sampleable ? _color : throw new InvalidOperationException("Target is not sampleable.");
     internal uint DepthTexture => _sampleable ? _depth : throw new InvalidOperationException("Target is not sampleable.");
 
-    internal unsafe void Bind(int width, int height, bool sampleable = false)
+    internal unsafe void Bind(int width, int height, bool sampleable = false, bool hdr = false, bool fullPrecision = false)
     {
-        if (_framebuffer != 0 && width == _width && height == _height && sampleable == _sampleable)
+        if (_framebuffer != 0 && width == _width && height == _height && sampleable == _sampleable && hdr == _hdr && fullPrecision == _fullPrecision)
         {
             gl.BindFramebuffer(FramebufferTarget.Framebuffer, _framebuffer);
             return;
@@ -22,6 +23,8 @@ internal sealed class SceneRenderTarget(GL gl) : IDisposable
         Dispose();
         _width = width; _height = height;
         _sampleable = sampleable;
+        _hdr = hdr;
+        _fullPrecision = fullPrecision;
         _framebuffer = gl.GenFramebuffer();
         gl.BindFramebuffer(FramebufferTarget.Framebuffer, _framebuffer);
         try
@@ -39,14 +42,14 @@ internal sealed class SceneRenderTarget(GL gl) : IDisposable
                     gl.FramebufferTexture2D(FramebufferTarget.Framebuffer, attachment, TextureTarget.Texture2D, texture, 0);
                     return texture;
                 }
-                _color = Texture(InternalFormat.Rgba8, PixelFormat.Rgba, PixelType.UnsignedByte, FramebufferAttachment.ColorAttachment0);
+                _color = Texture(fullPrecision ? InternalFormat.Rgba32f : hdr ? InternalFormat.Rgba16f : InternalFormat.Rgba8, PixelFormat.Rgba, fullPrecision ? PixelType.Float : hdr ? PixelType.HalfFloat : PixelType.UnsignedByte, FramebufferAttachment.ColorAttachment0);
                 _depth = Texture(InternalFormat.DepthComponent24, PixelFormat.DepthComponent, PixelType.UnsignedInt, FramebufferAttachment.DepthAttachment);
             }
             else
             {
             _color = gl.GenRenderbuffer();
             gl.BindRenderbuffer(RenderbufferTarget.Renderbuffer, _color);
-            gl.RenderbufferStorage(RenderbufferTarget.Renderbuffer, InternalFormat.Rgba8, (uint)width, (uint)height);
+            gl.RenderbufferStorage(RenderbufferTarget.Renderbuffer, hdr ? InternalFormat.Rgba16f : InternalFormat.Rgba8, (uint)width, (uint)height);
             gl.FramebufferRenderbuffer(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment0, RenderbufferTarget.Renderbuffer, _color);
             _depth = gl.GenRenderbuffer();
             gl.BindRenderbuffer(RenderbufferTarget.Renderbuffer, _depth);
@@ -67,6 +70,18 @@ internal sealed class SceneRenderTarget(GL gl) : IDisposable
         gl.BindFramebuffer(FramebufferTarget.DrawFramebuffer, destination);
         gl.BlitFramebuffer(0, 0, _width, _height, 0, 0, _width, _height, ClearBufferMask.ColorBufferBit, BlitFramebufferFilter.Nearest);
         gl.BindFramebuffer(FramebufferTarget.Framebuffer, destination);
+    }
+
+    internal void CopyFromCurrent(int width,int height,bool copyDepth=true,bool hdr=false)
+    {
+        uint source=(uint)gl.GetInteger(GLEnum.FramebufferBinding);
+        copyDepth |= _framebuffer == 0 || width != _width || height != _height || !_sampleable || hdr != _hdr;
+        Bind(width,height,true,hdr);
+        gl.BindFramebuffer(FramebufferTarget.ReadFramebuffer,source);
+        gl.BindFramebuffer(FramebufferTarget.DrawFramebuffer,_framebuffer);
+        var mask = copyDepth ? ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit : ClearBufferMask.ColorBufferBit;
+        gl.BlitFramebuffer(0,0,width,height,0,0,width,height,mask,BlitFramebufferFilter.Nearest);
+        gl.BindFramebuffer(FramebufferTarget.Framebuffer,source);
     }
 
     public void Dispose()

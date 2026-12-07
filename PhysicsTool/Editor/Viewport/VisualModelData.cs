@@ -12,6 +12,7 @@ public sealed class VisualModelData
     public List<VisualModelBone> Bones { get; } = new();
     public string AnimationSourcePath { get; set; } = string.Empty;
     public double AnimationFrame { get; set; }
+    internal Func<double, ISet<int>, IEnumerable<int>>? SampleMapPose { get; set; }
     public Vector3 BoundsMinimum { get; set; }
     public Vector3 BoundsMaximum { get; set; }
     public int TriangleCount { get; set; }
@@ -132,7 +133,8 @@ public enum VisualModelShaderModel
     Skin,
     Hair,
     Eye,
-    Eyelash
+    Eyelash,
+    EditorMarker
 }
 
 public sealed class VisualModelUvSet
@@ -144,6 +146,7 @@ public sealed class VisualModelUvSet
 
 public sealed class VisualModelMaterialSettings
 {
+    internal BotwFieldMaterial? Field { get; set; }
     public BotwParticleMaterial? Particle { get; set; }
     public TotkPreviewMaterial? Totk { get; set; }
     public BotwPreviewMaterial? Botw { get; set; }
@@ -239,6 +242,8 @@ public sealed class VisualModelTexture
     public int Height { get; init; }
     // RGBA8 pixels ordered from the OpenGL texture origin.
     public byte[] Pixels { get; init; } = Array.Empty<byte>();
+    // Authored levels 1..N, in the same channel encoding as Pixels.
+    public IReadOnlyList<byte[]> MipPixels { get; init; } = Array.Empty<byte[]>();
     public VisualModelAlphaMode AlphaMode { get; init; }
 }
 

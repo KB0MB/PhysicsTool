@@ -102,7 +102,7 @@ public sealed partial class MainWindow : Window
         Add(toolbar, "Open Physics", async () => await OpenDocument());
         Add(toolbar, "Open Actor", async () => await OpenActorBrowser());
         Add(toolbar, "Collision", () => ShowCollision(graphics));
-        Add(toolbar, "Map Editing", ShowShrineScene).Name = "MapEditing";
+        Add(toolbar, "Map Editing", ShowMapEditor).Name = "MapEditing";
         Add(toolbar, "Icon Tool", ShowIconTool).Name = "IconTool";
         _swap = _overview.SwapButton;
         _save = MenuCommand("Save", () => SaveDocument()); _save.Name = "SavePhysics";
@@ -299,7 +299,7 @@ public sealed partial class MainWindow : Window
         {
             if (_conversionBusy || ToolWorkspaceBusy) { e.Cancel = true; return; }
             if (_closingApproved) return;
-            if (_bphysicsView != null || _bphscView != null || _shrineView != null || Session.IsDirty || DonorSession.IsDirty || _savedOotSession?.IsDirty == true)
+            if (_bphysicsView != null || _bphscView != null || _shrineView != null || _botwMapView != null || Session.IsDirty || DonorSession.IsDirty || _savedOotSession?.IsDirty == true)
             {
                 e.Cancel = true;
                 if (_confirmingClose) return;
@@ -309,6 +309,7 @@ public sealed partial class MainWindow : Window
                     if (_bphysicsView != null && !await _bphysicsView.CanCloseAsync()) return;
                     if (_bphscView != null && !await _bphscView.CanCloseAsync()) return;
                     if (_shrineView != null && !await _shrineView.CanCloseAsync()) return;
+                    if (_botwMapView != null && !await _botwMapView.CanCloseAsync()) return;
                     if ((Session.IsDirty || DonorSession.IsDirty || _savedOotSession?.IsDirty == true) && !await Dialogs.Confirm(this, "Unsaved changes", "Discard unsaved changes in the current and donor files and close?")) return;
                     _closingApproved = true; Dispatcher.UIThread.Post(Close);
                 }
@@ -622,7 +623,17 @@ public sealed partial class MainWindow : Window
         else ResetEditorSolverRestPose();
         _clock.Restart(); _lastTick = 0; _timer.Start(); UpdateActions();
     }
-    public void StopSimulation() { _ootSimulating = false; _actorSimulating = false; if (_actorScene != null) { PoseActor(true, 0); UpdateActorPlayback(); } _timer.Stop(); _previewStepClock.Reset(); _solver = null; _ragdollSolver = null; _viewport.Simulated = null; _viewport.SimulatedBones = null; _viewport.SimulatedColliders = null; UpdateImportedModelPose(); UpdateEditorPlayback(); _viewport.InvalidateVisual(); UpdateActions(); }
+    public void StopSimulation()
+    {
+        bool actorChanged = _actorSimulating;
+        bool editorChanged = _ootSimulating || _solver != null || _ragdollSolver != null || _viewport.Simulated != null || _viewport.SimulatedBones != null;
+        _ootSimulating = false; _actorSimulating = false;
+        _timer.Stop(); _previewStepClock.Reset(); _solver = null; _ragdollSolver = null;
+        _viewport.Simulated = null; _viewport.SimulatedBones = null; _viewport.SimulatedColliders = null;
+        if (_actorScene != null) { if (actorChanged) PoseActor(true, 0); UpdateActorPlayback(); }
+        if (editorChanged) UpdateImportedModelPose();
+        UpdateEditorPlayback(); _viewport.InvalidateVisual(); UpdateActions();
+    }
     private Task<bool> CanReplace() => CanReplace(_savedOotSession ?? Session);
     private async Task<bool> CanReplace(EditorSession session) => !session.IsDirty || await Dialogs.Confirm(this, "Unsaved changes", "Discard unsaved changes in " + (System.IO.Path.GetFileName(session.Path) ?? "Untitled") + "?");
     private async Task NewDocument()
@@ -680,7 +691,8 @@ public sealed partial class MainWindow : Window
     public async Task LoadModelPathAsync(string path)
     {
         RequireBfres(path);
-        await LoadModelAsync(() => PortableModelImporter.LoadRig(path), path);
+        var compressionGame = Session.Document.IsOot ? ResourceCompressionGame.Oot : ResourceCompressionGame.Totk;
+        await LoadModelAsync(() => PortableModelImporter.LoadRig(path, compressionGame), path);
     }
     internal static void RequireBfres(string path)
     {
@@ -711,7 +723,7 @@ public sealed partial class MainWindow : Window
     private void UpdateModelActions()
     {
         UpdateActorExport();
-        _playerArmor.IsVisible = _actorScene?.ArmorCatalog != null;
+        _playerArmor.IsVisible = _actorScene?.WeaponCatalog != null;
         _playerArmor.IsEnabled = !_modelLoading;
         _evaluateHelpers.IsEnabled = _importedModel != null && !_modelLoading;
         _loadModel.IsEnabled = !_modelLoading; _clearModel.IsEnabled = !_modelLoading && _viewport.Model != null;

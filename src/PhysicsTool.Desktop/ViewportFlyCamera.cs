@@ -23,7 +23,7 @@ public sealed partial class PhysicsViewport
             float elapsed = (float)Math.Clamp((now - _flyTime) / (double)Stopwatch.Frequency, 0, .05); _flyTime = now;
             StepFly(elapsed);
         };
-        LostFocus += (_, _) => StopFly();
+        LostFocus += (_, _) => { StopFly(); _heldConstraintKeys.Clear(); };
         DetachedFromVisualTree += (_, _) => StopFly();
     }
     internal void StepFly(float elapsed)
@@ -47,6 +47,7 @@ public sealed partial class PhysicsViewport
     }
     protected override void OnKeyUp(KeyEventArgs e)
     {
+        _heldConstraintKeys.Remove(e.Key);
         if (_flyKeys.Remove(e.Key)) e.Handled = true;
         if (_flyKeys.Count == 0) _flyTimer.Stop();
         base.OnKeyUp(e);
@@ -56,7 +57,7 @@ public sealed partial class PhysicsViewport
         StopFly(); CancelCameraTransition(); FlyPosition = _center = position;
         _yaw = 0; _pitch = 0; Changed();
     }
-    private Matrix4x4 FlyMatrix
+    internal Matrix4x4 FlyProjection
     {
         get
         {
@@ -66,9 +67,10 @@ public sealed partial class PhysicsViewport
             // System.Numerics uses [0,1] depth. OpenGL expects [-1,1]; leaving
             // it unconverted wastes half the depth range and moves the near clip.
             projection *= Matrix4x4.CreateScale(1, 1, 2) * Matrix4x4.CreateTranslation(0, 0, -1);
-            return Matrix4x4.CreateTranslation(-FlyPosition) * Rotation * projection;
+            return projection;
         }
     }
+    private Matrix4x4 FlyMatrix => Matrix4x4.CreateTranslation(-FlyPosition) * Rotation * FlyProjection;
     private void FrameFly(Vector3 center, float extent)
     {
         CancelCameraTransition();

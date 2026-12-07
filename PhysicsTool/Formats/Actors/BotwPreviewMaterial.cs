@@ -7,7 +7,7 @@ using ResU = Syroot.NintenTools.Bfres;
 namespace HKCLTool;
 
 public sealed record BotwPreviewSampler(int WrapU = 0, int WrapV = 0, bool MinLinear = true, bool MagLinear = true,
-    int MipFilter = 2, float MinLod = 0, float MaxLod = 13);
+    int MipFilter = 2, float MinLod = 0, float MaxLod = 13, float LodBias = 0);
 
 public sealed class BotwPreviewMaterial
 {
@@ -17,12 +17,20 @@ public sealed class BotwPreviewMaterial
     public BotwPreviewSampler?[] Samplers { get; } = new BotwPreviewSampler?[6];
     public string[] UvSets { get; } = ["_u0", "_u1", "_u2", "_u3"];
     public Vector4[] VertexColors { get; set; } = [];
-    public bool Translucent => Options.GetValueOrDefault("gsys_renderstate") != 0;
+    public bool Translucent => Options.GetValueOrDefault("gsys_renderstate") >= 2;
+    public bool IsSeal { get; private set; }
+    internal bool TerrainRock { get; private set; }
+    public bool MainPass { get; private set; } = true;
     public string DisplayFace { get; private set; } = "both";
+    public bool DepthTest { get; private set; } = true;
+    public bool DepthWrite { get; private set; } = true;
+    public int DepthFunction { get; private set; } = 3;
+    public int Priority { get; private set; }
 
     internal BotwPreviewMaterial Clone()
     {
-        var copy = new BotwPreviewMaterial { DisplayFace = DisplayFace, VertexColors = VertexColors };
+        var copy = new BotwPreviewMaterial { DisplayFace = DisplayFace, VertexColors = VertexColors, IsSeal = IsSeal, TerrainRock = TerrainRock, MainPass = MainPass,
+            DepthTest = DepthTest, DepthWrite = DepthWrite, DepthFunction = DepthFunction, Priority = Priority };
         foreach (var p in Options) copy.Options[p.Key] = p.Value;
         foreach (var p in Parameters) copy.Parameters[p.Key] = (float[])p.Value.Clone();
         Textures.CopyTo(copy.Textures, 0); Samplers.CopyTo(copy.Samplers, 0); UvSets.CopyTo(copy.UvSets, 0);
@@ -65,7 +73,9 @@ public sealed class BotwPreviewMaterial
             attributes = a.AttribAssigns.Keys.ToDictionary(k => k, k => a.AttribAssigns[k].String);
             refs = u.TextureRefs.Select(t => t.Name).ToArray(); physical = u.Samplers.Keys.ToArray();
         }
-        var result = new BotwPreviewMaterial();
+        string materialName = (string)m.Name;
+        var result = new BotwPreviewMaterial { TerrainRock = materialName == "Mt_Rock_DeathMt_Wall" ||
+            (materialName.StartsWith("Mt_Rock_", StringComparison.Ordinal) && refs.Contains("MaterialAlb") && refs.Contains("MaterialCmb")) };
         foreach (var (key, text) in options)
         {
             string value = text.Trim().Trim('(', ')');
@@ -81,9 +91,26 @@ public sealed class BotwPreviewMaterial
             if (values.Length > 0) render[(string)r.Name] = Convert.ToString(values.GetValue(0), CultureInfo.InvariantCulture) ?? "";
         }
         result.DisplayFace = render.GetValueOrDefault("gsys_render_state_display_face", "both");
+        if (int.TryParse(render.GetValueOrDefault("gsys_priority"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int priority))
+            result.Priority = priority;
+        result.IsSeal = render.GetValueOrDefault("gsys_pass") == "seal";
+        // AreaMat supplies the interior volume, not a visible wall material.
+        bool interiorVolume = materialName == "Mt_AreaMat" && refs.Length == 0 && result.Options.GetValueOrDefault("uking_inner_material") == 1;
+        result.MainPass = !interiorVolume && !new[] { "gsys_cube_map_only", "gsys_dynamic_depth_shadow_only", "gsys_static_depth_shadow_only" }
+            .Any(key => render.GetValueOrDefault(key) is "1" or "true" or "True");
         if (render.TryGetValue("gsys_render_state_mode", out var mode))
-            result.Options["gsys_renderstate"] = mode is "translucent" or "custom" ? 1 : 0;
+            result.Options["gsys_renderstate"] = mode switch { "mask" => 1, "translucent" => 2, "custom" => 3, _ => 0 };
+        result.DepthTest = render.GetValueOrDefault("gsys_depth_test_enable") is not ("false" or "0");
+        result.DepthWrite = render.TryGetValue("gsys_depth_test_write", out var depthWrite)
+            ? depthWrite is "true" or "1" : !result.Translucent;
+        if (render.TryGetValue("gsys_depth_test_func", out var depthFunction))
+        {
+            int index = Array.IndexOf(new[] { "never", "less", "equal", "lequal", "greater", "notequal", "gequal", "always" }, depthFunction);
+            if (index >= 0) result.DepthFunction = index;
+        }
         if (render.TryGetValue("gsys_alpha_test_enable", out var alpha)) result.Options["gsys_alpha_test_enable"] = alpha is "true" or "1" ? 1 : 0;
+        result.IsSeal |= mode == "custom" && render.GetValueOrDefault("gsys_depth_test_write") is "false" or "0"
+            && result.Options.GetValueOrDefault("gsys_alpha_test_enable") != 0;
         if (render.TryGetValue("gsys_alpha_test_func", out var function))
         {
             int index = Array.IndexOf(new[] { "never", "less", "equal", "lequal", "greater", "notequal", "gequal", "always" }, function);
@@ -106,14 +133,14 @@ public sealed class BotwPreviewMaterial
                 var sampler = sm.Samplers[slot];
                 result.Samplers[i] = new(Wrap(sampler.WrapModeU.ToString()), Wrap(sampler.WrapModeV.ToString()),
                     sampler.ShrinkXY == ResS.Sampler.ShrinkFilterModes.Linear, sampler.ExpandXY == ResS.Sampler.ExpandFilterModes.Linear,
-                    (int)sampler.Mipmap, sampler.MinLOD, sampler.MaxLOD);
+                    (int)sampler.Mipmap, sampler.MinLOD, sampler.MaxLOD, sampler.LODBias);
             }
             else
             {
                 var sampler = ((ResU.Material)source).Samplers[assigned].TexSampler;
                 result.Samplers[i] = new(Wrap(sampler.ClampX.ToString()), Wrap(sampler.ClampY.ToString()),
                     sampler.MinFilter.ToString() != "Point", sampler.MagFilter.ToString() != "Point",
-                    (int)sampler.MipFilter, sampler.MinLod, sampler.MaxLod);
+                    (int)sampler.MipFilter, sampler.MinLod, sampler.MaxLod, sampler.LodBias);
             }
         }
         byte[] data = m.ShaderParamData;
@@ -142,9 +169,14 @@ public sealed class BotwPreviewMaterial
             result.Options["gsys_alpha_test_enable"] = state.AlphaControl.AlphaTestEnabled ? 1 : 0;
             result.Options["gsys_alpha_test_func"] = (int)state.AlphaControl.AlphaFunc;
             result.Parameters["gsys_alpha_test_ref_value"] = [state.AlphaRefValue];
-            if (!result.Options.ContainsKey("gsys_renderstate"))
-                result.Options["gsys_renderstate"] = state.FlagsMode.ToString() is "Translucent" or "Custom" ? 1 : 0;
+            // The GX2 raster state overrides the shader archive's default option.
+            result.Options["gsys_renderstate"] = state.FlagsMode.ToString() switch { "AlphaMask" => 1, "Translucent" => 2, "Custom" => 3, _ => 0 };
             result.DisplayFace = state.PolygonControl.CullBack ? "front" : state.PolygonControl.CullFront ? "back" : "both";
+            result.DepthTest = state.DepthControl.DepthTestEnabled;
+            result.DepthWrite = state.DepthControl.DepthWriteEnabled;
+            result.DepthFunction = (int)state.DepthControl.DepthFunc;
+            result.IsSeal |= state.FlagsMode.ToString() == "Custom" && !state.DepthControl.DepthWriteEnabled
+                && state.AlphaControl.AlphaTestEnabled;
         }
         mesh.Material.Botw = result;
     }

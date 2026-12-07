@@ -10,7 +10,8 @@ public static class PortableModelImporter
     private static readonly Lazy<VisualModelTexture> EyeGlint = new(() => ModelTextures.Resource("EyeGlint.png"));
     internal static void ConfigureBfres() => HKCLTool.VisualModelImporter.EyeGlint = () => EyeGlint.Value;
     public static VisualModelData Load(string path) => LoadRig(path).Rest;
-    public static ImportedModelRig LoadRig(string path)
+    public static ImportedModelRig LoadRig(string path) => LoadRig(path, null);
+    internal static ImportedModelRig LoadRig(string path, ResourceCompressionGame? compressionGame)
     {
         path = Path.GetFullPath(path);
         bool compressedBfres = path.EndsWith(".bfres.zs", StringComparison.OrdinalIgnoreCase);
@@ -18,7 +19,7 @@ public static class PortableModelImporter
             throw new NotSupportedException("Select a BFRES, SBFRES, FBX, DAE, OBJ, glTF, or GLB model.");
         if (compressedBfres || Path.GetExtension(path).Equals(".bfres", StringComparison.OrdinalIgnoreCase) ||
             Path.GetExtension(path).Equals(".sbfres", StringComparison.OrdinalIgnoreCase))
-        { ConfigureBfres(); var rig = new BfresModelPose(path); var rest = rig.Sample(null, null); return new(rest, overrides => rig.Sample(rest, overrides))
+        { ConfigureBfres(); var rig = new BfresModelPose(path, compressionGame); var rest = rig.Sample(null, null); return new(rest, overrides => rig.Sample(rest, overrides))
             { NativeSkeleton = (clip, frame, suppressed) => rig.Sample(null, null, clip, frame, suppressed, true) }; }
         using var context = new AssimpContext();
         var scene = context.ImportFile(path, PostProcessSteps.Triangulate | PostProcessSteps.GenerateSmoothNormals |

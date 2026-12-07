@@ -115,27 +115,41 @@ internal static class TexToGoTexture
         Dictionary<string, VisualModelTexture> textures, CancellationToken cancellation)
     {
         var attempted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var materialSurfaces = new Dictionary<string,int>(StringComparer.Ordinal);
         foreach (var model in document.Models)
             foreach (var material in ToolboxBfresDocument.Items((object)model.Materials))
             {
                 int surface = ToolboxTotkMaterial.SurfaceIndex((object)material);
+                materialSurfaces[(string)material.Name] = surface;
                 foreach (var reference in ToolboxBfresDocument.Items((object)material.TextureRefs))
                 {
-                    cancellation.ThrowIfCancellationRequested();
                     string name = reference is string text ? text : (string)reference.Name;
-                    string key = Key(name, surface);
-                    if (textures.ContainsKey(key) || !attempted.Add(key)) continue;
-                    try
-                    {
-                        var data = resources.Read($"TexToGo/{name}.txtg");
-                        if (data != null) textures[key] = Decode(data, name, surface);
-                        else if (resources.Read($"TexToGo/{name}.bntx") is { } bntx)
-                            textures[key] = DecodeBntx(bntx, name, surface);
-                        else resources.Warnings.Add($"Missing TexToGo/{name} (.txtg or .bntx/.bntx.zs)");
-                    }
-                    catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
-                    { resources.Warnings.Add($"Texture {name}: {UserFacingExceptionFormatter.Format(ex)}"); }
+                    LoadTexture(name, surface);
                 }
             }
+        if (document.Resource is Syroot.NintenTools.NSW.Bfres.ResFile nx)
+            foreach (var animation in nx.MaterialAnims)
+            {
+                var surfaces = animation.MaterialAnimDataList.Where(m => materialSurfaces.ContainsKey(m.Name) && m.TexturePatternAnimInfos.Count > 0)
+                    .Select(m => materialSurfaces[m.Name]).Distinct().ToArray();
+                foreach (int surface in surfaces)
+                    foreach (string name in animation.TextureNames) LoadTexture(name, surface);
+            }
+        void LoadTexture(string name, int surface)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            string key = Key(name, surface);
+            if (textures.ContainsKey(key) || !attempted.Add(key)) return;
+            try
+            {
+                var data = resources.Read($"TexToGo/{name}.txtg");
+                if (data != null) textures[key] = Decode(data, name, surface);
+                else if (resources.Read($"TexToGo/{name}.bntx") is { } bntx)
+                    textures[key] = DecodeBntx(bntx, name, surface);
+                else resources.Warnings.Add($"Missing TexToGo/{name} (.txtg or .bntx/.bntx.zs)");
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+            { resources.Warnings.Add($"Texture {name}: {UserFacingExceptionFormatter.Format(ex)}"); }
+        }
     }
 }

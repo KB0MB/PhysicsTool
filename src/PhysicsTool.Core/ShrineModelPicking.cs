@@ -1,21 +1,29 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using HKCLTool;
 
 namespace PhysicsTool.Core;
 
 internal sealed class ShrineModelPicking
 {
+    private sealed record MeshBounds(Vector3 Minimum, Vector3 Maximum);
+    // Placed meshes are replaced on edits; unchanged mesh references retain their bounds.
+    private static readonly ConditionalWeakTable<VisualModelMesh, MeshBounds> BoundsCache = new();
     private sealed record Mesh(int Index, int Actor, VisualModelMesh Data, Vector3 Min, Vector3 Max);
-    private readonly List<Mesh> _meshes = [];
+    private readonly List<Mesh> _meshes = [], _liquids = [];
     internal ShrineModelPicking(VisualModelData model)
     {
         foreach (var (mesh, index) in model.Meshes.Select((m, i) => (m, i)))
         {
-            if (mesh.Name.StartsWith("water:", StringComparison.Ordinal)) continue;
+            bool liquid = mesh.Material.Field is { Water: true } || mesh.Name.StartsWith("water:", StringComparison.Ordinal);
             int actor = ShrineSceneAssets.MeshActorIndex(mesh) ?? -1;
-            var min = new Vector3(float.MaxValue); var max = new Vector3(float.MinValue);
-            for (int i = 0; i < mesh.Vertices.Length; i += 8) { var p = Vertex(mesh, i / 8); min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
-            _meshes.Add(new(index, actor, mesh, min, max));
+            var bounds = BoundsCache.GetValue(mesh, static data =>
+            {
+                var min = new Vector3(float.MaxValue); var max = new Vector3(float.MinValue);
+                for (int i = 0; i < data.Vertices.Length; i += 8) { var p = Vertex(data, i / 8); min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
+                return new(min, max);
+            });
+            (liquid ? _liquids : _meshes).Add(new(index, actor, mesh, bounds.Minimum, bounds.Maximum));
         }
     }
     internal IEnumerable<int> Meshes(int actor) => _meshes.Where(m => m.Actor == actor).Select(m => m.Index);
@@ -25,11 +33,47 @@ internal sealed class ShrineModelPicking
         return meshes.Length == 0 ? null : (meshes.Select(m => m.Min).Aggregate(Vector3.Min), meshes.Select(m => m.Max).Aggregate(Vector3.Max));
     }
     internal int? Pick(Vector3 origin, Vector3 direction, ISet<int> hidden)
+        => RayHit(origin, direction, hidden, _meshes).Actor;
+
+    internal Vector3 PointInFront(Vector3 origin, Vector3 forward, ISet<int> hidden)
     {
-        int? actor = null; float closest = float.MaxValue;
-        foreach (var mesh in _meshes)
+        const float reach = 10;
+        var surfaces = _meshes.Concat(_liquids).Where(m => !BotwMapMarker.IsMarker(m.Data) &&
+            m.Data.Material.Botw is not { MainPass:false } && m.Data.Material.Particle == null);
+        var hit = RayHit(origin, forward, hidden, surfaces, reach);
+        return origin + forward * (hit.Distance is {} d ? d - Math.Min(.25f, d / 2) : reach);
+    }
+
+    internal float? HighestSurface(Vector2 xz, ISet<int> hidden)
+    {
+        var candidates = _meshes.Concat(_liquids).Where(m =>
+            !hidden.Contains(m.Index) && !BotwMapMarker.IsMarker(m.Data) &&
+            m.Data.Material.Botw is not { MainPass:false } && m.Data.Material.Particle == null &&
+            xz.X >= m.Min.X && xz.X <= m.Max.X && xz.Y >= m.Min.Z && xz.Y <= m.Max.Z).ToArray();
+        if (candidates.Length == 0) return null;
+        float top = candidates.Max(m => m.Max.Y) + 1f;
+        var hit = RayHit(new(xz.X,top,xz.Y), -Vector3.UnitY, hidden, candidates);
+        return hit.Distance is {} d ? top - d : null;
+    }
+    private static (int? Actor, float? Distance) RayHit(Vector3 origin, Vector3 direction, ISet<int> hidden, IEnumerable<Mesh> meshes, float limit = float.MaxValue)
+    {
+        int? actor = null; float closest = limit; int closestIndex = int.MaxValue;
+        var candidates = new List<(Mesh Mesh, float Near)>();
+        foreach (var mesh in meshes)
         {
-            if (hidden.Contains(mesh.Index) || !IntersectsBox(origin, direction, mesh.Min, mesh.Max, closest)) continue;
+            if (!hidden.Contains(mesh.Index) && IntersectsBox(origin, direction, mesh.Min, mesh.Max, closest, out float near))
+                candidates.Add((mesh, near));
+        }
+        candidates.Sort(static (a, b) =>
+        {
+            int order = a.Near.CompareTo(b.Near);
+            return order != 0 ? order : a.Mesh.Index.CompareTo(b.Mesh.Index);
+        });
+        foreach (var candidate in candidates)
+        {
+            // A nearer triangle rules out every remaining box beyond its hit distance.
+            if (candidate.Near > closest) break;
+            var mesh = candidate.Mesh;
             for (int i = 0; i + 2 < mesh.Data.Indices.Length; i += 3)
             {
                 var a = Vertex(mesh.Data, (int)mesh.Data.Indices[i]);
@@ -39,15 +83,16 @@ internal sealed class ShrineModelPicking
                 var s = origin - a; float u = Vector3.Dot(s, h) / determinant; if (u < 0 || u > 1) continue;
                 var q = Vector3.Cross(s, ab); float v = Vector3.Dot(direction, q) / determinant; if (v < 0 || u + v > 1) continue;
                 float distance = Vector3.Dot(ac, q) / determinant;
-                if (distance >= 0 && distance < closest) { closest = distance; actor = mesh.Actor >= 0 ? mesh.Actor : null; }
+                if (distance >= 0 && (distance < closest || distance == closest && mesh.Index < closestIndex))
+                { closest = distance; closestIndex = mesh.Index; actor = mesh.Actor >= 0 ? mesh.Actor : null; }
             }
         }
-        return actor;
+        return (actor, closestIndex == int.MaxValue ? null : closest);
     }
     private static Vector3 Vertex(VisualModelMesh mesh, int i) => new(mesh.Vertices[i * 8], mesh.Vertices[i * 8 + 1], mesh.Vertices[i * 8 + 2]);
-    private static bool IntersectsBox(Vector3 origin, Vector3 direction, Vector3 min, Vector3 max, float far)
+    private static bool IntersectsBox(Vector3 origin, Vector3 direction, Vector3 min, Vector3 max, float far, out float near)
     {
-        float near = 0;
+        near = 0;
         for (int axis = 0; axis < 3; axis++)
         {
             float o = origin[axis], d = direction[axis];

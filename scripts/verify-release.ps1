@@ -17,17 +17,25 @@ function Test-IconResources([byte[]]$Bytes, [string]$Rid) {
         foreach ($handle in $metadata.ManifestResources) {
             $resource = $metadata.GetManifestResource($handle)
             $name = $metadata.GetString($resource.Name)
-            if (-not $name.StartsWith('PhysicsTool.IconProps.')) { continue }
+            if (-not ($name.StartsWith('PhysicsTool.IconProps.') -or $name.StartsWith('PhysicsTool.CompressionDictionaries.'))) { continue }
             if (-not $resource.Implementation.IsNil) { throw "External icon resource in $Rid : $name" }
             $length = [BitConverter]::ToInt32($block, [int]$resource.Offset)
             $data = [byte[]]::new($length)
             [Array]::Copy($block, [int]$resource.Offset + 4, $data, 0, $length)
-            $found[$name.Substring('PhysicsTool.IconProps.'.Length)] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
+            $found[$name] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
         }
         foreach ($name in $iconResources) {
             $expected = (Get-FileHash -LiteralPath (Join-Path $root "src/PhysicsTool.Core/Presets/IconProps/$name") -Algorithm SHA256).Hash
-            if ($found[$name] -ne $expected) { throw "Missing or different built-in icon resource: $Rid $name" }
+            if ($found["PhysicsTool.IconProps.$name"] -ne $expected) { throw "Missing or different built-in icon resource: $Rid $name" }
         }
+        foreach ($game in @('TotK','OoT')) {
+            $names = if ($game -eq 'TotK') { @('zs.zsdic','bcett.byml.zsdic','pack.zsdic') } else { @('zs.zsdic','bcett.byml.zsdic','pack.zsdic','bkprb.zsdic') }
+            foreach ($name in $names) {
+                $expected = (Get-FileHash -LiteralPath (Join-Path $root "PhysicsTool/Formats/Actors/Resources/Compression/$game/$name") -Algorithm SHA256).Hash
+                if ($found["PhysicsTool.CompressionDictionaries.$game.$name"] -ne $expected) { throw "Missing or different built-in compression dictionary: $Rid $game $name" }
+            }
+        }
+        Write-Output "PASS: $Rid embeds all TotK and OoT compression dictionaries."
         Write-Output "PASS: $Rid embeds matching Link, Riju and Zelda assets, textures and definitions."
     } finally { $pe.Dispose(); $stream.Dispose() }
 }
@@ -119,6 +127,15 @@ try {
             (-not $builtInProp -and $entry.FullName -match '\.(pdb|log|hkcl|bphcl|bfres|sbfres|sbactorpack)$')) { throw "Unexpected source archive file: $($entry.FullName)" }
     }
     if (-not $source.GetEntry("PhysicsTool-$Version-source/PhysicsTool.slnx")) { throw 'Primary solution missing from source archive.' }
+    foreach ($game in @('TotK','OoT')) {
+        $names = if ($game -eq 'TotK') { @('zs.zsdic','bcett.byml.zsdic','pack.zsdic') } else { @('zs.zsdic','bcett.byml.zsdic','pack.zsdic','bkprb.zsdic') }
+        foreach ($name in $names) {
+            $relative = "PhysicsTool/Formats/Actors/Resources/Compression/$game/$name"
+            $data = Read-Entry $source ("PhysicsTool-$Version-source/" + $relative)
+            $expected = (Get-FileHash -LiteralPath (Join-Path $root $relative) -Algorithm SHA256).Hash
+            if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)) -ne $expected) { throw "Source compression dictionary mismatch: $game $name" }
+        }
+    }
     foreach ($name in $iconResources) {
         $data = Read-Entry $source ("PhysicsTool-$Version-source/src/PhysicsTool.Core/Presets/IconProps/" + $name)
         $expected = (Get-FileHash -LiteralPath (Join-Path $root "src/PhysicsTool.Core/Presets/IconProps/$name") -Algorithm SHA256).Hash

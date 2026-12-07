@@ -43,7 +43,7 @@ internal sealed partial class OotActorResources
     internal static OotActorResources Load(BotwActorCatalogEntry entry)
     {
         var root = ResourceRoot(entry.ResourceRoot);
-        var compression = new TotkResourceCompression();
+        var compression = new TotkResourceCompression(ResourceCompressionGame.Oot);
         var pack = BotwSarcArchive.Parse(compression.Decode(File.ReadAllBytes(entry.Path), [root]));
         var result = new OotActorResources(root, pack, ReadShared(root, compression));
         result.ResolveActor(entry.Name);

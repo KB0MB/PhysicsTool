@@ -10,13 +10,14 @@ public sealed partial class MainWindow
     private CollisionView? _collisionView;
     private BphscView? _bphscView;
     private ShrineSceneView? _shrineView;
+    private BotwMapView? _botwMapView;
     private IconToolView? _iconView;
     private BphysicsView? _bphysicsView;
     internal BphysicsView? BphysicsWorkspace => _bphysicsView;
     private Func<Task>? _compoundBack;
     private bool _confirmingClose;
     internal bool IsToolWorkspaceVisible => !ReferenceEquals(Content, _mainContent);
-    private bool ToolWorkspaceBusy => _collisionView?.Busy == true || _bphscView?.Busy == true || _shrineView?.Busy == true || _iconView?.Busy == true;
+    private bool ToolWorkspaceBusy => _collisionView?.Busy == true || _bphscView?.Busy == true || _shrineView?.Busy == true || _botwMapView?.Busy == true || _iconView?.Busy == true;
     internal CollisionView? CollisionWorkspace => _collisionView;
 
     private void ShowBphysics(string path)
@@ -61,6 +62,33 @@ public sealed partial class MainWindow
         ShowToolWorkspace(_shrineView, "Map scene", () => { Content = _mainContent; return Task.CompletedTask; });
     }
 
+    internal async Task ShowMapEditor()
+    {
+        var choices = new Grid { ColumnDefinitions = new("*,*"), Margin = new Thickness(20) };
+        var dialog = new Window { Title = "Map Editor", Width = 360, SizeToContent = SizeToContent.Height, CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = choices };
+        var botw = new Button { Content = "BOTW", HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+        var totk = new Button { Content = "TOTK", HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Center };
+        botw.Click += (_, _) => dialog.Close("BOTW"); totk.Click += (_, _) => dialog.Close("TOTK");
+        choices.Children.Add(botw); Grid.SetColumn(totk, 1); choices.Children.Add(totk);
+        string? game = await dialog.ShowDialog<string?>(this);
+        if (game == "TOTK") ShowShrineScene();
+        else if (game == "BOTW")
+        {
+            PauseEditorAnimation(); _actorPlaying = false; StopSimulation();
+            var view = _botwMapView = new BotwMapView(this, ModelSurface != null);
+            ShowToolWorkspace(view, "BotW Map Editor", async () =>
+            {
+                if (!await view.CanCloseAsync()) return;
+                bool releasedSection = view.Assets != null;
+                view.Unload();
+                Content = _mainContent;
+                _botwMapView = null;
+                await view.AtlasReady;
+                if (releasedSection) await BotwMapView.ReclaimClosedSectionAsync();
+            });
+        }
+    }
+
     internal void ShowIconTool()
     {
         PauseEditorAnimation(); _actorPlaying = false; StopSimulation();
@@ -82,7 +110,7 @@ public sealed partial class MainWindow
             if (returning) return;
             // A background task in a retained, hidden workspace must not swallow Back.
             bool busy = view switch { CollisionView v => v.Busy, BphscView v => v.Busy,
-                ShrineSceneView v => v.Busy, IconToolView v => v.Busy, _ => false };
+                ShrineSceneView v => v.Busy, BotwMapView v => v.Busy, IconToolView v => v.Busy, _ => false };
             if (busy) return;
             returning = true;
             try { await back(); UpdateActorPlayback(); }

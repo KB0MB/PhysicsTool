@@ -65,6 +65,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Resources\Branding\PhysicsTool.ico" />
+    <EmbeddedResource Include="Formats/Actors/Resources/Compression/TotK/*.zsdic" LogicalName="PhysicsTool.CompressionDictionaries.TotK.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Formats/Actors/Resources/Compression/OoT/*.zsdic" LogicalName="PhysicsTool.CompressionDictionaries.OoT.%(Filename)%(Extension)" />
     <EmbeddedResource Include="Resources\VisualModel\ToolboxDefaultTexture.png" />
     <EmbeddedResource Include="Formats\Collision\IceHail\**\*.js" />
     <EmbeddedResource Include="Formats\Collision\IceHail\compound.json" />

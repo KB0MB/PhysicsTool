@@ -91,6 +91,7 @@ namespace PhysicsTool.Core
                 cancellation.ThrowIfCancellationRequested();
                 var bytes = resources.ReadModel(group.Key) ?? throw new FileNotFoundException("Model not found: " + group.Key);
                 var document = new ToolboxBfresDocument(bytes);
+                if (resources.IsTotk && dyes != null) IconDyes.LoadProjectAnimations(document, resources, group.Key);
                 document.ReadTextures(textures, resources.Warnings);
                 if (resources.IsTotk) TexToGoTexture.Load(document, resources, textures, cancellation);
                 else foreach (var suffix in document.IsSwitch ? new[] { ".Tex" } : new[] { ".Tex1" })

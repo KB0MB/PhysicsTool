@@ -9,8 +9,8 @@ public sealed partial class MainWindow
 
     private async Task ShowPlayerArmor()
     {
-        if (_actorScene?.ArmorCatalog is not { } catalog) return;
-        await new PlayerArmorWindow(catalog, _actorScene.EquippedArmor, SwapPlayerArmorAsync,
+        if (_actorScene?.WeaponCatalog == null) return;
+        await new PlayerArmorWindow(_actorScene.ArmorCatalog, _actorScene.EquippedArmor, SwapPlayerArmorAsync,
             _actorScene.WeaponCatalog, _actorScene.Weapons, SwapPlayerEquipmentAsync).ShowDialog(this);
     }
 
@@ -21,7 +21,8 @@ public sealed partial class MainWindow
         IReadOnlyDictionary<PlayerWeaponKind, PlayerWeaponSelection> weapons, CancellationToken cancellation)
     {
         var old = _actorScene;
-        if (old?.ArmorCatalog == null || _modelLoading) throw new InvalidOperationException("Player armor is not available while another model is loading.");
+        if (old?.WeaponCatalog == null || _modelLoading) throw new InvalidOperationException("Equipment is not available while another model is loading.");
+        if (old.ArmorCatalog == null && armor.Count != 0) throw new InvalidOperationException("NPC equipment supports weapons only.");
         var request = ++_modelRequest;
         var clipName = ActorAnimation?.Name; var clipResource = ActorAnimation?.ResourceName;
         _actorTimer.Stop(); _modelLoading = true; UpdateModelActions();
@@ -31,7 +32,7 @@ public sealed partial class MainWindow
             var progress = new Progress<string>(message => { if (request == _modelRequest) _status.Text = message; });
             var sameArmor = armor.Count == old.EquippedArmor.Count && armor.All(p =>
                 old.EquippedArmor.TryGetValue(p.Key, out var current) &&
-                old.ArmorCatalog.VisibleEntry(p.Key, current)?.Name == old.ArmorCatalog.VisibleEntry(p.Key, p.Value)?.Name);
+                old.ArmorCatalog!.VisibleEntry(p.Key, current)?.Name == old.ArmorCatalog.VisibleEntry(p.Key, p.Value)?.Name);
             if (sameArmor)
             {
                 await Task.Run(() => old.ChangeWeapons(weapons, progress, cancellation), cancellation);

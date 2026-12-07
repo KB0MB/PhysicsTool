@@ -99,7 +99,7 @@ public sealed partial class PhysicsViewport
     }
     public void SelectRectangle(Rect rectangle, SelectionOperation operation)
     {
-        if (!CanSelect || !ShowPhysics) return;
+        if (!CanSelect || !ShowPhysics && ModelItemPicker == null) return;
         SelectionRequested?.Invoke(SelectionPoints().Where(p => rectangle.Contains(Project(p.Position))).Select(p => p.Index).ToArray(), operation);
     }
     private static SelectionOperation Operation(KeyModifiers modifiers) => modifiers.HasFlag(KeyModifiers.Control) || modifiers.HasFlag(KeyModifiers.Meta)
@@ -117,7 +117,7 @@ public sealed partial class PhysicsViewport
         var shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift); var alt = e.KeyModifiers.HasFlag(KeyModifiers.Alt);
         _orbit = (properties.IsMiddleButtonPressed || alt && properties.IsLeftButtonPressed) && !shift;
         _panning = (properties.IsMiddleButtonPressed || alt && properties.IsLeftButtonPressed) && shift;
-        _selecting = properties.IsLeftButtonPressed && !alt && CanSelect && ShowPhysics;
+        _selecting = properties.IsLeftButtonPressed && !alt && CanSelect && (ShowPhysics || ModelItemPicker != null);
         _selectionModifiers = e.KeyModifiers; _selectionRect = default;
         if (_orbit || _panning || _selecting) { _gesturePointer = e.Pointer; e.Pointer.Capture(this); e.Handled = true; }
         Cursor = new Cursor(_panning ? StandardCursorType.SizeAll : _orbit ? StandardCursorType.Hand : StandardCursorType.Arrow);
@@ -171,6 +171,10 @@ public sealed partial class PhysicsViewport
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e) { if (!TransformActive) ZoomAt(e.Delta.Y, e.GetPosition(this)); e.Handled = true; }
     protected override void OnKeyDown(KeyEventArgs e)
     {
+        // Switch between world and local space on distinct taps, never on OS key repeat.
+        if (TransformActive && _startOrientation.HasValue && e.Key is (Key.X or Key.Y or Key.Z) &&
+            (e.KeyModifiers & ~KeyModifiers.Shift) == 0 && !_heldConstraintKeys.Add(e.Key))
+        { e.Handled = true; return; }
         // Reserve plain S for backwards movement, even with a selected scene actor.
         if (FlyNavigation && e.Key == Key.S && e.KeyModifiers == KeyModifiers.Shift && TransformKey(e)) { e.Handled = true; return; }
         if (FlyKey(e)) { e.Handled = true; return; }

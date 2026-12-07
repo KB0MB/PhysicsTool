@@ -13,12 +13,14 @@ public sealed partial class MainWindow
         DragDrop.SetAllowDrop(this, true);
         AddHandler(DragDrop.DragOverEvent, (_, e) =>
         {
+            if (e.Handled) return;
             e.DragEffects = !IsToolWorkspaceVisible && !_openingDroppedPhysics && !_conversionBusy && IsEnabled && !_viewport.TransformActive && GetPhysicsDropPath(e.DataTransfer) != null
                 ? e.DragEffects & DragDropEffects.Copy : DragDropEffects.None;
             e.Handled = true;
         }, RoutingStrategies.Bubble, handledEventsToo: true);
         AddHandler(DragDrop.DropEvent, async (_, e) =>
         {
+            if (e.Handled) return;
             var path = GetPhysicsDropPath(e.DataTransfer);
             e.Handled = true;
             e.DragEffects = path != null ? DragDropEffects.Copy : DragDropEffects.None;

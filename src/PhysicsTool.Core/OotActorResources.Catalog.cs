@@ -30,7 +30,7 @@ internal sealed partial class OotActorResources
         var cached = ReadCatalog(cachePath, root, sharedStamps);
         var updated = new Dictionary<string, CachedActor>(StringComparer.Ordinal);
         var checkedDependencies = new Dictionary<string, ResourceStamp>(StringComparer.Ordinal);
-        var compression = new TotkResourceCompression();
+        var compression = new TotkResourceCompression(ResourceCompressionGame.Oot);
         Dictionary<string, byte[]>? shared = null;
         var actors = new List<BotwActorCatalogEntry>();
         var warnings = new List<string>();

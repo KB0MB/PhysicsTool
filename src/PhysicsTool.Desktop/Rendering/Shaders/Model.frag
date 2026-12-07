@@ -150,6 +150,19 @@ vec3 inverseRotateEulerXyz(vec3 value, vec3 rotation)
 void main()
 {
     vec4 surface = uUseTexture != 0 ? texture(uTexture, vAlbedoUv) : vec4(1.0);
+    if (uShaderModel == 6)
+    {
+        vec2 edge = min(vAlbedoUv, 1.0 - vAlbedoUv);
+        float border = smoothstep(0.015, 0.025, min(edge.x, edge.y));
+        vec3 face = mix(vec3(0.12,0.22,0.25), vec3(0.69,0.81,0.83), border);
+        vec2 logoUv = (vAlbedoUv - 0.5) / 0.72 + 0.5;
+        vec4 logo = texture(uTexture, clamp(logoUv, 0.0, 1.0));
+        float inside = step(0.0, min(logoUv.x, logoUv.y)) * step(max(logoUv.x, logoUv.y), 1.0);
+        face = mix(face, logo.rgb, logo.a * inside * float(uUseTexture != 0));
+        float shade = 0.78 + 0.22 * max(dot(normalize(vNormal), normalize(vec3(0.4,0.8,0.3))), 0.0);
+        FragColor = vec4(face * shade, 1.0);
+        return;
+    }
     float sourceAlpha = surface.a * uColor.a;
     if ((uAlphaMode == 1 && sourceAlpha < 0.5) ||
         (uAlphaMode == 2 && sourceAlpha < 0.01))
