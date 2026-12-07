@@ -4,7 +4,7 @@ A tool for editing and previewing cloth, helper-bone, ragdoll and collision data
 
 Available for Windows, Linux and macOS with an Avalonia interface.
 
-Download **2.2.2** from [Releases](https://github.com/KB0MB/PhysicsTool/releases/tag/PT2.2.2). Extract the whole ZIP before running the app; the .NET runtime is included. See the [release notes](docs/RELEASE_2.2.2.md) and [platform requirements](docs/RELEASING.md#platform-checks).
+Download **2.3.0** from [Releases](https://github.com/KB0MB/PhysicsTool/releases/tag/PT2.3.0). Extract the whole ZIP before running the app; the .NET runtime is included. See the [release notes](docs/RELEASE_2.3.0.md) and [platform requirements](docs/RELEASING.md#platform-checks).
 
 ## Features
 

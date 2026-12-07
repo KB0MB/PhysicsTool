@@ -21,6 +21,8 @@ The packager refuses to omit a required helper. It creates self-contained Window
 
 The manual release workflow builds/tests on matching GitHub runners and uploads artifacts only. It does not publish a GitHub release.
 
+Keep complete platform builds for at least the two most recent stable releases. Verify the new downloads and the previous release's six platform packages before pruning older platform ZIPs. Preserve historical tags, release notes and source archives.
+
 ## Settings
 
 Writable Windows folders keep settings.json and actor-folders.json beside the application. Protected Windows folders, Linux and macOS use the .NET LocalApplicationData directory under PhysicsTool. Put an empty portable.txt beside the executable to opt into portable storage on other platforms; the directory must be writable. Existing adjacent settings are imported only when a per-user file does not already exist.
