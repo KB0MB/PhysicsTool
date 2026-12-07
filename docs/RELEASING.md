@@ -17,7 +17,7 @@ Build the standalone MeshCodec helper with CMake for the target OS/CPU, installi
 ./scripts/verify-release.ps1 -Version 2.0
 ```
 
-The packager refuses to omit a required helper. It creates self-contained Windows/Linux/macOS x64 and ARM64 ZIPs, a separate source ZIP and SHA256SUMS.txt under artifacts/releases/2.0. It preserves Unix executable permissions and excludes settings, debug symbols, game fixtures and the legacy proprietary FBX bridge. The macOS app bundle is not signed or notarized.
+The packager refuses to omit a required helper. Upload only the six Windows/Linux/macOS x64 and ARM64 ZIPs from `artifacts/releases/<version>`. GitHub provides source downloads from the release tag and displays a SHA-256 digest for each uploaded build. Local verification hashes and any optional source snapshot (`-IncludeSource`) stay in `artifacts/release-checks/<version>`. The packager preserves Unix executable permissions and excludes settings, debug symbols, game fixtures and the legacy proprietary FBX bridge. The macOS app bundle is not signed or notarized.
 
 The manual release workflow builds/tests on matching GitHub runners and uploads artifacts only. It does not publish a GitHub release.
 
@@ -45,7 +45,7 @@ The uncertain Toolbox MeshCodec wrapper has been removed. The standalone helper 
 
 Avalonia's open-source desktop framework is MIT-licensed. It does not require buying a commercial Avalonia license to distribute this application. Its copyright/permission notice must accompany distribution; it is included under Licenses.
 
-PhysicsTool retains its existing GPL-3.0 license. It also uses AGPL-3.0-or-later Tkmm.BymlLibrary; its terms apply to the combined work as described in GPLv3 section 13, not only to a standalone DLL. Publish the matching source ZIP alongside binary ZIPs and keep the dependency notices. The exact unmodified BYML source revision is bundled under Licenses. MeshCodec is a separate GPL-2.0 executable with its corresponding source archive. GPL-licensed Toolbox/Ice-Hail adaptations are included in the main source archive.
+PhysicsTool retains its existing GPL-3.0 license. It also uses AGPL-3.0-or-later Tkmm.BymlLibrary; its terms apply to the combined work as described in GPLv3 section 13, not only to a standalone DLL. Build from the tagged revision so GitHub's source archives match the binaries, and keep the dependency notices. The exact unmodified BYML source revision is bundled under Licenses. MeshCodec is a separate GPL-2.0 executable with its corresponding source archive. GPL-licensed Toolbox/Ice-Hail adaptations are included in the main source archive.
 
 Licenses/NuGet-inventory.json records restored package versions, upstream repositories and available commit IDs. Package notices include Avalonia, Inter's SIL Open Font License, Lucide, Skia/HarfBuzz, Assimp, .NET and the bundled readers. Cross-built helpers also retain Zig/LLVM, musl and MinGW notices. Native helper source archives retain their upstream notices and local modifications.
 

@@ -2,7 +2,7 @@ param(
     [string]$Version = '2.3.0',
     [ValidateSet('win-x64','win-arm64','linux-x64','linux-arm64','osx-x64','osx-arm64')]
     [string[]]$Runtimes = @('win-x64','win-arm64','linux-x64','linux-arm64','osx-x64','osx-arm64'),
-    [switch]$SkipSource,
+    [switch]$IncludeSource,
     [switch]$IncludeWorkingTree
 )
 $ErrorActionPreference = 'Stop'
@@ -12,13 +12,14 @@ $root = Split-Path $PSScriptRoot
 $releaseNotes = Join-Path $root "docs/RELEASE_$Version.md"
 if (-not (Test-Path -LiteralPath $releaseNotes)) { throw "Release notes missing: $releaseNotes" }
 $output = Join-Path $root "artifacts/releases/$Version"
+$checks = Join-Path $root "artifacts/release-checks/$Version"
 $excludedFeature = '(?i)(^|/)(umii[^/]*|[^/]*miiicons[^/]*)(/|$)'
 Push-Location $root
 try { $trackedFeature = @(git -c core.quotepath=false ls-files | Where-Object { $_ -match $excludedFeature }) }
 finally { Pop-Location }
 if ($trackedFeature.Count) { throw "Unreleased appearance-editor files are tracked: $($trackedFeature -join ', ')" }
 $work = Join-Path $root ('artifacts/package-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $output,$work -Force | Out-Null
+New-Item -ItemType Directory -Path $output,$work,$checks -Force | Out-Null
 function Zip-Folder([string]$Directory, [string]$File) {
     $stream = [IO.File]::Open($File, [IO.FileMode]::Create, [IO.FileAccess]::Write)
     $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
@@ -114,10 +115,12 @@ foreach ($rid in $Runtimes) {
         (Join-Path $resources 'Licenses/MeshCodec-source.zip'), (Join-Path $app "Tools/MeshCodec/$rid/$helperName"))) {
         if (-not (Test-Path -LiteralPath $required)) { throw "Missing release file: $required" }
     }
-    Zip-Folder $stage (Join-Path $output "PhysicsTool-$Version-$rid.zip")
+    $zip = Join-Path $output "PhysicsTool-$Version-$rid.zip"
+    Zip-Folder $stage $zip
+    (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash | Set-Content -LiteralPath (Join-Path $checks "$rid.sha256")
     Write-Output "Packaged $rid"
 }
-if (-not $SkipSource) {
+if ($IncludeSource) {
     $sourceStage = Join-Path $work 'source'
     $sourceRoot = Join-Path $sourceStage "PhysicsTool-$Version-source"
     Push-Location $root
@@ -137,11 +140,7 @@ if (-not $SkipSource) {
         New-Item -ItemType Directory -Path (Split-Path $target) -Force | Out-Null
         Copy-Item -LiteralPath $source -Destination $target
     }
-    Zip-Folder $sourceStage (Join-Path $output "PhysicsTool-$Version-source.zip")
+    Zip-Folder $sourceStage (Join-Path $checks "PhysicsTool-$Version-source.zip")
 }
-$hashes = Get-ChildItem -LiteralPath $output -Filter *.zip | Sort-Object Name | ForEach-Object {
-    ((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) + '  ' + $_.Name
-}
-[IO.File]::WriteAllLines((Join-Path $output 'SHA256SUMS.txt'), $hashes)
 Write-Output "Release archives: $output"
 Write-Output "Build staging (not a release): $work"

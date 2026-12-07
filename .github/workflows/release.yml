@@ -50,7 +50,7 @@ jobs:
           exit $LASTEXITCODE
       - name: Package
         shell: pwsh
-        run: ./scripts/package-release.ps1 -Version $env:RELEASE_VERSION -Runtimes $env:RELEASE_RID -SkipSource
+        run: ./scripts/package-release.ps1 -Version $env:RELEASE_VERSION -Runtimes $env:RELEASE_RID
       - uses: actions/upload-artifact@v4
         with:
           name: PhysicsTool-${{ inputs.version }}-${{ matrix.rid }}

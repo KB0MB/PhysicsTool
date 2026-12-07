@@ -1,9 +1,10 @@
-param([string]$Version = '2.3.0', [switch]$SkipSource)
+param([string]$Version = '2.3.0', [switch]$IncludeSource)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'zip-unix.ps1')
 $root = Split-Path $PSScriptRoot
 $excludedFeature = '(?i)(^|/)(umii[^/]*|[^/]*miiicons[^/]*)(/|$)'
 $directory = Join-Path $root "artifacts/releases/$Version"
+$checks = Join-Path $root "artifacts/release-checks/$Version"
 $iconResources = @('Armor_Icon.sbfres','LinkEyes.bfres','Textures.json.gz',
     'Armor_Icon_Riju.sbfres','Riju.Profile.json','Riju.Textures.json.gz','Riju.NativeTextures.json.gz','Riju.Materials.json','Riju.Player.0.bfres',
     'Armor_Icon_Zelda.sbfres','Zelda.Profile.json','Zelda.Textures.json.gz','Zelda.NativeTextures.json.gz','Zelda.Materials.json','Zelda.Player.0.bfres')
@@ -64,6 +65,8 @@ function Test-Architecture([byte[]]$Bytes, [string]$Rid) {
 }
 foreach ($rid in @('win-x64','win-arm64','linux-x64','linux-arm64','osx-x64','osx-arm64')) {
     $file = Join-Path $directory "PhysicsTool-$Version-$rid.zip"
+    $hash = (Get-Content -LiteralPath (Join-Path $checks "$rid.sha256") -Raw).Trim()
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $rid" }
     Set-ZipUnixOrigin $file -VerifyOnly
     $zip = [IO.Compression.ZipFile]::OpenRead($file)
     try {
@@ -115,8 +118,8 @@ foreach ($rid in @('win-x64','win-arm64','linux-x64','linux-arm64','osx-x64','os
         Write-Output "PASS: $rid architecture, executable permissions, license/source notices and privacy checks."
     } finally { $zip.Dispose() }
 }
-if (-not $SkipSource) {
-$source = [IO.Compression.ZipFile]::OpenRead((Join-Path $directory "PhysicsTool-$Version-source.zip"))
+if ($IncludeSource) {
+$source = [IO.Compression.ZipFile]::OpenRead((Join-Path $checks "PhysicsTool-$Version-source.zip"))
 try {
     foreach ($entry in $source.Entries) {
         if ($entry.FullName -match $excludedFeature) { throw "Unreleased feature in source archive: $($entry.FullName)" }
@@ -142,9 +145,5 @@ try {
         if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)) -ne $expected) { throw "Source icon resource mismatch: $name" }
     }
 } finally { $source.Dispose() }
-}
-foreach ($line in Get-Content (Join-Path $directory 'SHA256SUMS.txt')) {
-    $hash, $name = $line -split '  ', 2
-    if ((Get-FileHash (Join-Path $directory $name) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash) { throw "Checksum mismatch: $name" }
 }
 Write-Output 'PASS: all SHA-256 checksums and requested source archive checks.'
