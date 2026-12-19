@@ -449,7 +449,10 @@ internal static class BotwMapChecks
                 {
                     var view = window.GetVisualDescendants().OfType<BotwMapView>().Single(); Wait(() => !view.Busy);
                     Wait(() => view.AtlasReady.IsCompleted);
-                    Require(view.GetVisualDescendants().OfType<BotwMapSelector>().Single().TileCount == 80, "World map tiles incomplete");
+                    view.AtlasReady.GetAwaiter().GetResult();
+                    var selector = view.GetVisualDescendants().OfType<BotwMapSelector>().Single();
+                    var open = view.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, "Open section"));
+                    Require(selector.Section == null && !open.IsEnabled, "Section opened without a selection");
                     var tabs = view.GetVisualDescendants().OfType<TabControl>().Single();
                     Require(tabs.Items.OfType<TabItem>().Select(t => t.Header?.ToString()).SequenceEqual(new[] { "Overworld", "Shrines and dungeons" }), "Missing shrine browser tab");
                     tabs.SelectedIndex = 1; Dispatcher.UIThread.RunJobs();
@@ -464,9 +467,14 @@ internal static class BotwMapChecks
         }
         finally { window.Close(); Dispatcher.UIThread.RunJobs(); }
     }
+    // macOS can expose the temporary directory through /var -> /private/var.
+    // Use the physical path so these save tests never export through a symlink.
+    private static string TestFolder(string prefix) =>
+        Path.Combine(BotwMapDocument.ResolveExportPath(Path.GetTempPath()), prefix + "-" + Guid.NewGuid());
+
     private static void CheckYamlKeys()
     {
-        var temp=Path.Combine(Path.GetTempPath(),"map-yaml-keys-"+Guid.NewGuid());
+        var temp = TestFolder("map-yaml-keys");
         var dump=Path.Combine(temp,"dump"); var mod=Path.Combine(temp,"mod");
         var relative=Path.Combine("Map","MainField","E-7","E-7_Dynamic.smubin");
         var path=Path.Combine(dump,relative);
@@ -496,12 +504,16 @@ internal static class BotwMapChecks
         }
         Match(RawInputModifiers.None,first); Match(RawInputModifiers.None,last); Match(RawInputModifiers.None,first);
         Match(RawInputModifiers.Shift,last); Match(RawInputModifiers.Shift,first);
-        Press(Key.S,RawInputModifiers.Control); Wait(()=>window.WroteFiles);
+        Press(Key.S, RawInputModifiers.Control);
+        Wait(() => window.WroteFiles || window.OwnedWindows.Any());
+        if (window.OwnedWindows.FirstOrDefault() is { } dialog)
+            throw new Exception(dialog.Title + ": " + string.Join(" ", dialog.GetVisualDescendants().OfType<TextBlock>().Select(b => b.Text)));
         Require(BotwSectionYamlWindow.FormatYaml(File.ReadAllBytes(Path.Combine(mod,relative))).Contains("TestChestEdited"),"Ctrl+S lost edit");
         window.Close(); Dispatcher.UIThread.RunJobs();
     }
     internal static void Selector()
     {
+        CheckAtlasFirstFrame();
         CheckCameraMap();
         CheckYamlKeys();
         CheckEditFocus();
@@ -640,9 +652,13 @@ internal static class BotwMapChecks
             return image.GetPixel(50,50).Red;
         }
         Require(Sample()>=50,"Pending section was painted black before its texture arrived");
-        map.SetTile("A-1",3,BotwMapSelector.CreateTile(new()
-            {Name="test",Width=1,Height=1,Pixels=[255,255,255,255]}),true);
+        var tile = new VisualModelTexture { Name="test", Width=1, Height=1, Pixels=[255,255,255,255] };
+        map.SetTile("A-1", 3, BotwMapSelector.CreateTile(tile), true);
         Require(Sample()>240,"Early overview tile received the unavailable-section wash");
+        // The chooser can open without a game dump. Exercise a complete atlas here with synthetic tiles.
+        foreach (string section in BotwMapSources.Sections.Where(s => s != "A-1"))
+            map.SetTile(section, 3, BotwMapSelector.CreateTile(tile), true);
+        Require(map.TileCount == 80, "World map tiles incomplete");
         map.SetSections([],clearMap:false);
         Require(Sample()<110,"Known unavailable section lost its wash");
         map.ClearTiles();
@@ -730,7 +746,7 @@ internal static class BotwMapChecks
     }
     private static void CheckEditFocus()
     {
-        string dump=Path.Combine(Path.GetTempPath(),"map-focus-"+Guid.NewGuid());
+        string dump = TestFolder("map-focus");
         string path=Path.Combine(dump,"Map","MainField","E-7","E-7_Dynamic.smubin");
         SeedMapBudget(dump,"Map/MainField/E-7/E-7_Dynamic.smubin");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -745,7 +761,7 @@ internal static class BotwMapChecks
         Directory.CreateDirectory(Path.GetDirectoryName(unpinned)!);File.Copy(interior,unpinned);
         string trial=Path.Combine(dump,"Map","MainFieldDungeon","FinalTrial","FinalTrial_Static.smubin");
         Directory.CreateDirectory(Path.GetDirectoryName(trial)!);File.Copy(interior,trial);
-        string mod=Path.Combine(Path.GetTempPath(),"map-save-"+Guid.NewGuid());
+        string mod = TestFolder("map-save");
         Directory.CreateDirectory(mod); File.WriteAllText(Path.Combine(mod,"rules.txt"),"");
         var window=new Window{Width=960,Height=680};var view=new BotwMapView(window,false,dump,mod);
         window.Content=view;window.Show();
