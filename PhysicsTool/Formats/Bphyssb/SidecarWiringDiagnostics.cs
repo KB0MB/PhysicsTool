@@ -346,8 +346,7 @@ internal static class SidecarWiringDiagnostics
     private static string ReadName(AampReadObject item, int fallbackIndex) =>
         item.Find("name")?.AsString() ?? $"bone_{fallbackIndex}";
 
-    private static string Normalize(string name) =>
-        name.StartsWith("Link:", StringComparison.OrdinalIgnoreCase) ? name[5..] : name;
+    private static string Normalize(string name) => BotwSkeletonNames.Local(name);
 
     private sealed record Field(string Name, uint Hash);
     private sealed record FieldOutput(string Name, OutputCurves Output);

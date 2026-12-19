@@ -1,8 +1,7 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 
 namespace Ryujinx.Graphics.Gal.Texture
 {
@@ -61,60 +60,56 @@ namespace Ryujinx.Graphics.Gal.Texture
             int    Y, 
             int    Z)
         {
-            using (MemoryStream InputStream = new MemoryStream(InputBuffer))
+            if (BlockX < 1 || BlockX > 12 || BlockY < 1 || BlockY > 12)
+                throw new ASTCDecoderException("Block size unsupported!");
+            if (BlockZ != 1 || Z != 1)
+                throw new ASTCDecoderException("3D compressed textures unsupported!");
+            if (X < 0 || Y < 0 || ((X + (long)BlockX - 1) / BlockX) * ((Y + (long)BlockY - 1) / BlockY) > InputBuffer.Length / 16)
+                throw new ASTCDecoderException("Invalid ASTC dimensions or truncated block data.");
+
+            var pixels = new byte[checked(X * Y * sizeof(int))];
+            var scratch = new BlockWorkspace();
+            var block = new byte[16];
+            var decoded = new int[144];
+            int offset = 0;
+            for (int y = 0; y < Y; y += BlockY)
             {
-                BinaryReader BinReader = new BinaryReader(InputStream);
-
-                if (BlockX > 12 || BlockY > 12)
+                int rows = Math.Min(BlockY, Y - y);
+                for (int x = 0; x < X; x += BlockX)
                 {
-                    throw new Exception("Block size unsupported!");
-                }
+                    Buffer.BlockCopy(InputBuffer, offset, block, 0, block.Length);
+                    offset += block.Length;
+                    DecompressBlock(block, decoded, BlockX, BlockY, scratch);
 
-                if (BlockZ != 1 || Z != 1)
-                {
-                    throw new Exception("3D compressed textures unsupported!");
-                }
-
-                using (MemoryStream OutputStream = new MemoryStream())
-                {
-                    int BlockIndex = 0;
-
-                    for (int j = 0; j < Y; j += BlockY)
+                    // Edge blocks are padded. Only copy the part inside the texture.
+                    int rowBytes = Math.Min(BlockX, X - x) * sizeof(int);
+                    for (int row = 0; row < rows; row++)
                     {
-                        for (int i = 0; i < X; i += BlockX)
-                        {
-                            int[] DecompressedData = new int[144];
-
-                            DecompressBlock(BinReader.ReadBytes(0x10), DecompressedData, BlockX, BlockY);
-
-                            int DecompressedWidth = Math.Min(BlockX, X - i);
-                            int DecompressedHeight = Math.Min(BlockY, Y - j);
-                            int BaseOffsets = (j * X + i) * 4;
-
-                            for (int jj = 0; jj < DecompressedHeight; jj++)
-                            {
-                                OutputStream.Seek(BaseOffsets + jj * X * 4, SeekOrigin.Begin);
-
-                                byte[] OutputBuffer = new byte[DecompressedData.Length * sizeof(int)];
-                                Buffer.BlockCopy(DecompressedData, 0, OutputBuffer, 0, OutputBuffer.Length);
-
-                                OutputStream.Write(OutputBuffer, jj * BlockX * 4, DecompressedWidth * 4);
-                            }
-
-                            BlockIndex++;
-                        }
+                        int destination = ((y + row) * X + x) * sizeof(int);
+                        Buffer.BlockCopy(decoded, row * BlockX * sizeof(int), pixels, destination, rowBytes);
                     }
-
-                    return OutputStream.ToArray();
                 }
             }
+            return pixels;
         }
 
-        public static bool DecompressBlock(
-            byte[] InputBuffer, 
-            int[]  OutputBuffer, 
-            int    BlockWidth, 
-            int    BlockHeight)
+        // Each decode owns its workspace; independent texture jobs can run concurrently.
+        private sealed class BlockWorkspace
+        {
+            internal readonly int[] Colors = new int[32];
+            internal readonly ASTCPixel[][] Endpoints = { new ASTCPixel[2], new ASTCPixel[2], new ASTCPixel[2], new ASTCPixel[2] };
+            internal readonly int[][] Weights = { new int[144], new int[144] };
+            internal readonly int[][] Unquantized = { new int[144], new int[144] };
+            internal readonly List<IntegerEncoded> Values = new List<IntegerEncoded>(64);
+        }
+
+        public static bool DecompressBlock(byte[] InputBuffer, int[] OutputBuffer, int BlockWidth, int BlockHeight)
+        {
+            return DecompressBlock(InputBuffer, OutputBuffer, BlockWidth, BlockHeight, new BlockWorkspace());
+        }
+
+        private static bool DecompressBlock(byte[] InputBuffer, int[] OutputBuffer, int BlockWidth, int BlockHeight,
+            BlockWorkspace scratch)
         {
             BitArrayStream    BitStream   = new BitArrayStream(new BitArray(InputBuffer));
             TexelWeightParams TexelParams = DecodeBlockInfo(BitStream);
@@ -278,14 +273,10 @@ namespace Ryujinx.Graphics.Gal.Texture
             Debug.Assert(BitStream.Position + TexelParams.GetPackedBitSize() == 128);
 
             // Decode both color data and texel weight data
-            int[] ColorValues = new int[32]; // Four values * two endpoints * four maximum partitions
-            DecodeColorValues(ColorValues, ColorEndpointStream.ToByteArray(), ColorEndpointMode, NumberPartitions, ColorDataBits);
-
-            ASTCPixel[][] EndPoints = new ASTCPixel[4][];
-            EndPoints[0] = new ASTCPixel[2];
-            EndPoints[1] = new ASTCPixel[2];
-            EndPoints[2] = new ASTCPixel[2];
-            EndPoints[3] = new ASTCPixel[2];
+            int[] ColorValues = scratch.Colors;
+            Array.Clear(ColorValues, 0, ColorValues.Length);
+            DecodeColorValues(ColorValues, ColorEndpointStream.ToByteArray(), ColorEndpointMode, NumberPartitions, ColorDataBits, scratch.Values);
+            ASTCPixel[][] EndPoints = scratch.Endpoints;
 
             int ColorValuesPosition = 0;
 
@@ -314,17 +305,15 @@ namespace Ryujinx.Graphics.Gal.Texture
             int cLen = 16 - ClearByteStart;
             for (int i = ClearByteStart; i < ClearByteStart + cLen; i++) TexelWeightData[i] = 0;
 
-            List<IntegerEncoded> TexelWeightValues = new List<IntegerEncoded>();
+            var TexelWeightValues = scratch.Values;
+            TexelWeightValues.Clear();
             BitArrayStream WeightBitStream         = new BitArrayStream(new BitArray(TexelWeightData));
 
             IntegerEncoded.DecodeIntegerSequence(TexelWeightValues, WeightBitStream, TexelParams.MaxWeight, TexelParams.GetNumWeightValues());
             
             // Blocks can be at most 12x12, so we can have as many as 144 weights
-            int[][] Weights = new int[2][];
-            Weights[0] = new int[144];
-            Weights[1] = new int[144];
-
-            UnquantizeTexelWeights(Weights, TexelWeightValues, TexelParams, BlockWidth, BlockHeight);
+            var Weights = scratch.Weights;
+            UnquantizeTexelWeights(Weights, TexelWeightValues, TexelParams, BlockWidth, BlockHeight, scratch.Unquantized);
 
             // Now that we have endpoints and weights, we can interpolate and generate
             // the proper decoding...
@@ -335,7 +324,7 @@ namespace Ryujinx.Graphics.Gal.Texture
                     int Partition = Select2DPartition(PartitionIndex, i, j, NumberPartitions, ((BlockHeight * BlockWidth) < 32));
                     Debug.Assert(Partition < NumberPartitions);
 
-                    ASTCPixel Pixel = new ASTCPixel(0, 0, 0, 0);
+                    int packed = 0;
                     for (int Component = 0; Component < 4; Component++)
                     {
                         int Component0 = EndPoints[Partition][0].GetComponent(Component);
@@ -353,18 +342,14 @@ namespace Ryujinx.Graphics.Gal.Texture
                         int Weight = Weights[Plane][j * BlockWidth + i];
                         int FinalComponent = (Component0 * (64 - Weight) + Component1 * Weight + 32) / 64;
 
-                        if (FinalComponent == 65535)
-                        {
-                            Pixel.SetComponent(Component, 255);
-                        }
-                        else
-                        {
-                            double FinalComponentFloat = FinalComponent;
-                            Pixel.SetComponent(Component, (int)(255.0 * (FinalComponentFloat / 65536.0) + 0.5));
-                        }
+                        // Endpoint components arrive as A, R, G, B. Pack the rounded
+                        // eight-bit result straight into its little-endian RGBA slot.
+                        int value = (255 * FinalComponent + 32768) >> 16;
+                        int shift = Component == 0 ? 24 : (Component - 1) * 8;
+                        packed |= (byte)value << shift;
                     }
 
-                    OutputBuffer[j * BlockWidth + i] = Pixel.Pack();
+                    OutputBuffer[j * BlockWidth + i] = packed;
                 }
             }
 
@@ -462,12 +447,13 @@ namespace Ryujinx.Graphics.Gal.Texture
             List<IntegerEncoded> Weights, 
             TexelWeightParams    TexelParams, 
             int                  BlockWidth, 
-            int                  BlockHeight)
+            int                  BlockHeight,
+            int[][]              Unquantized)
         {
-            int WeightIndices   = 0;
-            int[][] Unquantized = new int[2][];
-            Unquantized[0]      = new int[144];
-            Unquantized[1]      = new int[144];
+            int WeightIndices = 0;
+            // Interpolation reads padding next to the weight grid.
+            Array.Clear(Unquantized[0], 0, Unquantized[0].Length);
+            Array.Clear(Unquantized[1], 0, Unquantized[1].Length);
 
             for (int i = 0; i < Weights.Count; i++)
             {
@@ -868,12 +854,32 @@ namespace Ryujinx.Graphics.Gal.Texture
             }
         }
 
+        // Several adjacent ranges use the same bounded integer encoding. Keep
+        // the smallest value of each run so the block loop can skip duplicates.
+        private static readonly (int Range, IntegerEncoded Encoding)[] ColorEncodings = BuildColorEncodings();
+
+        private static (int, IntegerEncoded)[] BuildColorEncodings()
+        {
+            var choices = new List<(int, IntegerEncoded)>();
+            var previous = IntegerEncoded.CreateEncoding(0);
+            for (int range = 1; range <= 255; range++)
+            {
+                var encoding = IntegerEncoded.CreateEncoding(range);
+                if (encoding.MatchesEncoding(previous)) continue;
+                choices.Add((range, encoding));
+                previous = encoding;
+            }
+            choices.Reverse();
+            return choices.ToArray();
+        }
+
         static void DecodeColorValues(
             int[]  OutputValues, 
             byte[] InputData, 
             uint[] Modes, 
             int    NumberPartitions, 
-            int    NumberBitsForColorData)
+            int    NumberBitsForColorData,
+            List<IntegerEncoded> IntegerEncodedSequence)
         {
             // First figure out how many color values we have
             int NumberValues = 0;
@@ -885,33 +891,15 @@ namespace Ryujinx.Graphics.Gal.Texture
 
             // Then based on the number of values and the remaining number of bits,
             // figure out the max value for each of them...
-            int Range = 256;
-
-            while (--Range > 0)
+            int Range = 0;
+            foreach (var choice in ColorEncodings)
             {
-                IntegerEncoded IntEncoded = IntegerEncoded.CreateEncoding(Range);
-                int BitLength             = IntEncoded.GetBitLength(NumberValues);
-
-                if (BitLength <= NumberBitsForColorData)
-                {
-                    // Find the smallest possible range that matches the given encoding
-                    while (--Range > 0)
-                    {
-                        IntegerEncoded NewIntEncoded = IntegerEncoded.CreateEncoding(Range);
-                        if (!NewIntEncoded.MatchesEncoding(IntEncoded))
-                        {
-                            break;
-                        }
-                    }
-
-                    // Return to last matching range.
-                    Range++;
-                    break;
-                }
+                if (choice.Encoding.GetBitLength(NumberValues) > NumberBitsForColorData) continue;
+                Range = choice.Range;
+                break;
             }
 
-            // We now have enough to decode our integer sequence.
-            List<IntegerEncoded> IntegerEncodedSequence = new List<IntegerEncoded>();
+            IntegerEncodedSequence.Clear();
             BitArrayStream ColorBitStream               = new BitArrayStream(new BitArray(InputData));
 
             IntegerEncoded.DecodeIntegerSequence(IntegerEncodedSequence, ColorBitStream, Range, NumberValues);

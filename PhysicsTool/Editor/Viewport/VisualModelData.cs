@@ -2,6 +2,10 @@ using System.Numerics;
 
 namespace HKCLTool;
 
+internal sealed record MapSkinPart(VisualModelMesh BindMesh, int[][] Bones, float[][] Weights);
+internal sealed record MapSkinLoop(int First, MapSkinPart[] Parts, Matrix4x4 Placement,
+    Func<double, int> FrameAt, Func<int, Matrix4x4[]> Palette);
+
 // The visual model never becomes part of an HKCL/BPHCL/HKRG document. Keeping
 // its data model separate makes that boundary explicit and prevents a physics
 // save from accidentally serializing visual-only state.
@@ -13,6 +17,7 @@ public sealed class VisualModelData
     public string AnimationSourcePath { get; set; } = string.Empty;
     public double AnimationFrame { get; set; }
     internal Func<double, ISet<int>, IEnumerable<int>>? SampleMapPose { get; set; }
+    internal List<MapSkinLoop> MapSkins { get; } = new();
     public Vector3 BoundsMinimum { get; set; }
     public Vector3 BoundsMaximum { get; set; }
     public int TriangleCount { get; set; }
@@ -144,8 +149,14 @@ public sealed class VisualModelUvSet
     public float[] Coordinates { get; init; } = Array.Empty<float>();
 }
 
+internal sealed record TotkCaveMaterial(VisualModelTexture?[] Textures, float[] BlendAttributes);
+internal sealed record TotkTerrainSurface(Vector2 Origin, Vector4[] Pages, Vector4[] Materials,
+    byte[][] Nodes, VisualModelTexture[] Albedo, VisualModelTexture[] Detail);
+
 public sealed class VisualModelMaterialSettings
 {
+    internal TotkCaveMaterial? Cave { get; set; }
+    internal TotkTerrainSurface? Terrain { get; set; }
     internal BotwFieldMaterial? Field { get; set; }
     public BotwParticleMaterial? Particle { get; set; }
     public TotkPreviewMaterial? Totk { get; set; }
@@ -178,6 +189,8 @@ public sealed class VisualModelMaterialSettings
     public VisualModelMaterialSettings Clone() => new()
     {
         Particle = Particle,
+        Cave = Cave,
+        Terrain = Terrain,
         Totk = Totk,
         Botw = Botw,
         UseBotwPreviewShader = UseBotwPreviewShader,
@@ -216,6 +229,11 @@ public sealed class VisualModelMesh
     public Vector3[] ShadowOffsets { get; init; } = [];
     public string TangentUvSet { get; set; } = "";
     public uint[] Indices { get; init; } = Array.Empty<uint>();
+    // Optional BFRES triangle lists share the full-resolution vertex buffer.
+    internal uint[][] DetailLevels { get; set; } = [];
+    // One identity per source pose, without retaining its unplaced vertex arrays.
+    internal object? PlacementKey { get; init; }
+    internal Matrix4x4 PlacementTransform { get; init; } = Matrix4x4.Identity;
     public Vector4 BaseColor { get; init; } = Vector4.One;
     public VisualModelCullingMode CullingMode { get; init; }
     public VisualModelTexture? Texture { get; set; }

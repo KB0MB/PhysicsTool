@@ -14,7 +14,35 @@ namespace PhysicsTool.Desktop;
 
 internal sealed class BotwMapSelector : Control
 {
-    private Dictionary<string,WriteableBitmap> _tiles=new();
+    private sealed record Tile(int Level, WriteableBitmap Image);
+    private readonly Dictionary<string,Tile> _tiles = new(), _detail = new();
+    private const long IdleBudget = 256L * 1024 * 1024;
+    private readonly Dictionary<(string,int),(Tile Tile,long Used)> _idle = new();
+    private readonly HashSet<string> _warmed = [];
+    private readonly Dictionary<string,Tile> _resident = new();
+    private bool _preloadFull, _catalogReady;
+    private static readonly IBrush PendingTile = new SolidColorBrush(Color.FromRgb(62,78,81));
+    internal int FullTileCount => _resident.Count + _detail.Values.Count(t => t.Level==0);
+    internal void PreloadFull(bool enabled)
+    {
+        if (_preloadFull==enabled) return;
+        _preloadFull=enabled;
+        if (enabled)
+        {
+            foreach (var key in _idle.Keys.Where(k=>k.Item2==0).ToArray())
+                Park(key.Item1,TakeIdle(key)!);
+        }
+        else
+        {
+            foreach (var section in _resident.Keys.ToArray())
+                Park(section,TakeIdle((section,0))!);
+        }
+        ViewChanged?.Invoke();
+    }
+    private long _idleBytes, _clock;
+    private static long Bytes(Tile tile) => (long)tile.Image.PixelSize.Width * tile.Image.PixelSize.Height * 4;
+    internal event Action? ViewChanged;
+    private event Action? TilesChanged;
     private HashSet<string> _available=[];
     private HashSet<string>? _modSections;
     private bool _highlightMods;
@@ -22,8 +50,18 @@ internal sealed class BotwMapSelector : Control
     private event Action? ShrineStyleChanged;
     internal void HighlightMods(bool value) { _highlightMods = value; InvalidateVisual(); _flash.InvalidateVisual(); ShrineStyleChanged?.Invoke(); }
     internal bool IsDimmed(string section) => _highlightMods && _modSections != null && !_modSections.Contains(section);
-    private double _zoom=1;
-    private Vector _pan;
+    internal sealed class MapCamera
+    {
+        internal double Zoom = 1;
+        // World coordinates under the viewport center, independent of the control's size.
+        internal Vector Center;
+    }
+    private readonly MapCamera _camera;
+    // Wii U v208 pause map: 0x02EA6A4C indexes the four scales at 0x10469920.
+    // Our fit view is the game's widest stop (0.045), rather than scale 1.0.
+    private const double MaxZoom = 1.0 / .045;
+    internal static int DetailLevel(double zoom) =>
+        zoom >= MaxZoom ? 0 : zoom >= .28/.045 ? 1 : zoom >= .10/.045 ? 2 : 3;
     private Point _down,_last;
     private bool _dragging,_moved;
     private string? _hover;
@@ -44,11 +82,80 @@ internal sealed class BotwMapSelector : Control
     private WriteableBitmap? _shrineIcon;
     private WriteableBitmap? _shrineGlow,_shrineFlash,_orangeIcon,_orangeGlow;
     private readonly FlashOverlay _flash;
-    internal BotwMapSelector()
+    internal BotwMapSelector(MapCamera? camera = null)
     {
+        _camera = camera ?? new();
+        SizeChanged += (_,_) => InvalidateMapView();
+        PropertyChanged += (_,e) => { if(e.Property == IsVisibleProperty && IsVisible) InvalidateMapView(); };
+        EffectiveViewportChanged += (_,_) => ViewChanged?.Invoke();
         _flash=new FlashOverlay(this){IsHitTestVisible=false};
         LogicalChildren.Add(_flash);
         VisualChildren.Add(_flash);
+    }
+    private void InvalidateMapView()
+    {
+        InvalidateVisual();
+        _flash.InvalidateVisual();
+        ViewChanged?.Invoke();
+    }
+
+    internal sealed class CameraMap : Control
+    {
+        private readonly PhysicsViewport _view;
+        private readonly Func<BotwMapSelector?> _source;
+        private static readonly Geometry Arrow = Geometry.Parse("M 0,-10 L 7,8 L 0,4 L -7,8 Z");
+        private static readonly IBrush Gold = new SolidColorBrush(Color.FromRgb(255,222,99));
+        private static readonly IBrush Back = new SolidColorBrush(Color.FromRgb(32,46,46));
+        private static readonly Pen Rim = new(new SolidColorBrush(Color.FromRgb(195,186,148)),2);
+        private static readonly Pen Ink = new(Brushes.Black,1.6);
+        private static readonly FormattedText North = new("N", System.Globalization.CultureInfo.InvariantCulture,
+            FlowDirection.LeftToRight, Typeface.Default, 12, Brushes.White);
+
+        internal CameraMap(PhysicsViewport view, Func<BotwMapSelector?> source, params BotwMapSelector[] layers)
+        {
+            _view=view; _source=source; Name="SceneMinimap";
+            Width=Height=156; Margin=new Thickness(12);
+            HorizontalAlignment=Avalonia.Layout.HorizontalAlignment.Right;
+            VerticalAlignment=Avalonia.Layout.VerticalAlignment.Bottom;
+            IsHitTestVisible=false; Focusable=false;
+            AttachedToVisualTree+=(_,_)=>{
+                view.CameraChanged+=InvalidateVisual;
+                foreach(var layer in layers) layer.TilesChanged+=InvalidateVisual;
+            };
+            DetachedFromVisualTree+=(_,_)=>{
+                view.CameraChanged-=InvalidateVisual;
+                foreach(var layer in layers) layer.TilesChanged-=InvalidateVisual;
+            };
+        }
+        public override void Render(DrawingContext ctx)
+        {
+            if (_source() is not {} atlas) return;
+            var camera=_view.FlyPosition;
+            var center=new Rect(Bounds.Size).Center;
+            double radius=Math.Min(center.X,center.Y)-3;
+            if(radius<4) return;
+            var disc=new Rect(center.X-radius,center.Y-radius,2*radius,2*radius);
+            // Each atlas cell spans 1000 world units; keep a 300-unit radius around the camera.
+            double k=radius/300;
+            var world=new Rect(center.X-(5000+camera.X)*k,center.Y-(4000+camera.Z)*k,10000*k,8000*k);
+            using(ctx.PushGeometryClip(new EllipseGeometry(disc)))
+            {
+                ctx.FillRectangle(Back,disc);
+                foreach(string section in BotwMapSources.Sections)
+                {
+                    var rect=atlas.TileRect(section,world);
+                    if(!rect.Intersects(disc)) continue;
+                    var tile=atlas._detail.GetValueOrDefault(section) ?? atlas._resident.GetValueOrDefault(section) ?? atlas._tiles.GetValueOrDefault(section);
+                    if(tile!=null) ctx.DrawImage(tile.Image,new Rect(tile.Image.Size),rect);
+                }
+            }
+            ctx.DrawEllipse(null,Rim,center,radius,radius);
+            ctx.DrawEllipse(Back,null,new Point(center.X,disc.Y+9),9,9);
+            ctx.DrawText(North,new Point(center.X-North.Width/2,disc.Y+9-North.Height/2));
+            var look=-_view.ViewDirection;
+            using(ctx.PushTransform(Matrix.CreateRotation(Math.Atan2(look.X,-look.Z))*Matrix.CreateTranslation(center.X,center.Y)))
+                ctx.DrawGeometry(Gold,Ink,Arrow);
+        }
     }
     protected override Size ArrangeOverride(Size finalSize)
     {
@@ -60,7 +167,7 @@ internal sealed class BotwMapSelector : Control
         private bool _pending;
         public override void Render(DrawingContext context)
         {
-            if(map.VisiblePins.Length==0 || map._shrineFlash==null)return;
+            if(!IsEffectivelyVisible || map.VisiblePins.Length==0 || map._shrineFlash==null)return;
             bool anyBlue=false;
             using(context.PushOpacity(FlashOpacity()))
             using(context.PushClip(new Rect(Bounds.Size)))
@@ -127,23 +234,133 @@ internal sealed class BotwMapSelector : Control
     internal event Action? SelectionChanged;
     internal event Action? OpenRequested;
     internal int TileCount=>_tiles.Count;
+    internal int TilePixels(string section) => (_detail.GetValueOrDefault(section) ?? _tiles.GetValueOrDefault(section))?.Image.PixelSize.Width ?? 0;
+    private double MapScale => Math.Min(Bounds.Width / 10000, Bounds.Height / 8000) * _camera.Zoom;
     private Rect MapRect
     {
-        get {double scale=Math.Min(Bounds.Width/10000,Bounds.Height/8000)*_zoom;var size=new Size(10000*scale,8000*scale);return new(new Point((Bounds.Width-size.Width)/2+_pan.X,(Bounds.Height-size.Height)/2+_pan.Y),size);}
+        get
+        {
+            double scale = MapScale;
+            var size = new Size(10000 * scale, 8000 * scale);
+            return new Rect(new Point((Bounds.Width-size.Width)/2,(Bounds.Height-size.Height)/2) - _camera.Center * scale, size);
+        }
     }
     internal void SetSections(IEnumerable<string> available, bool clearMap = true, HashSet<string>? modSections = null)
     {
-        if (clearMap) ReplaceTiles([]);
-        _available=available.ToHashSet(); _modSections=modSections;
+        if (clearMap) ClearTiles();
+        _available=available.ToHashSet(); _modSections=modSections; _catalogReady=true;
         if(Section!=null && !_available.Contains(Section)){Section=null;Spawn=null;}
         InvalidateVisual();_flash.InvalidateVisual();ShrineStyleChanged?.Invoke();SelectionChanged?.Invoke();
     }
-    internal void ReplaceTiles(Dictionary<string,WriteableBitmap> tiles)
+    internal void RemoveOverview(string section)
     {
-        var old = _tiles;
-        _tiles = tiles;
-        foreach (var image in old.Values) image.Dispose();
+        if (_tiles.Remove(section,out var old)) { old.Image.Dispose(); InvalidateVisual(); }
+    }
+    internal void ClearTiles(bool keepOverview=false)
+    {
+        if (!keepOverview)
+        {
+            foreach (var tile in _tiles.Values) tile.Image.Dispose();
+            _tiles.Clear();
+        }
+        foreach (var tile in _detail.Values) tile.Image.Dispose();
+        foreach (var entry in _idle.Values) entry.Tile.Image.Dispose();
+        foreach (var tile in _resident.Values) tile.Image.Dispose();
+        _resident.Clear(); _catalogReady=false;
+        _idle.Clear(); _warmed.Clear(); _idleBytes = _clock = 0;
+        _detail.Clear();
         InvalidateVisual();
+    }
+    internal void SetTile(string section, int level, WriteableBitmap image, bool overview)
+    {
+        var tiles = overview ? _tiles : _detail;
+        if (tiles.Remove(section,out var old))
+        {
+            if (overview) old.Image.Dispose();
+            else Park(section,old);
+        }
+        tiles[section] = new(level,image);
+        if (!overview && level==2) _warmed.Add(section);
+        TilesChanged?.Invoke();
+        InvalidateVisual();
+    }
+    internal void CacheDetail(string section, int level, WriteableBitmap image)
+    {
+        if (level==2) _warmed.Add(section);
+        Park(section,new(level,image));
+    }
+    private void Park(string section,Tile tile)
+    {
+        var key=(section,tile.Level);
+        if (TakeIdle(key) is {} old) old.Image.Dispose();
+        if (tile.Level==0 && _preloadFull) { _resident.Add(section,tile); return; }
+        _idle.Add(key,(tile,++_clock));
+        _idleBytes+=Bytes(tile);
+        while (_idleBytes>IdleBudget)
+            TakeIdle(_idle.MinBy(kv=>kv.Value.Used).Key)!.Image.Dispose();
+    }
+    private Tile? TakeIdle((string,int) key)
+    {
+        if (key.Item2==0 && _resident.Remove(key.Item1,out var full)) return full;
+        if (!_idle.Remove(key,out var entry)) return null;
+        _idleBytes-=Bytes(entry.Tile);
+        return entry.Tile;
+    }
+    internal (string Section,int Level)? NextWarm(HashSet<(string,int)> missing)
+    {
+        if (IsEffectivelyVisible && Bounds.Width>0)
+        {
+            foreach (var section in _tiles.Keys)
+                if (!_warmed.Contains(section) && !missing.Contains((section,2))) return (section,2);
+            if (_preloadFull)
+                foreach (var section in _tiles.Keys)
+                    if (!_resident.ContainsKey(section) && _detail.GetValueOrDefault(section)?.Level!=0 && !missing.Contains((section,0)))
+                        return (section,0);
+        }
+        return null;
+    }
+    private Rect TileRect(string section, Rect map) => new(map.X+(section[0]-'A')*map.Width/10,
+        map.Y+(section[2]-'1')*map.Height/8,map.Width/10,map.Height/8);
+
+    internal (string Section,int Level)? NextDetail(HashSet<(string,int)> missing)
+    {
+        var map = MapRect;
+        var viewport = new Rect(Bounds.Size);
+        int target = DetailLevel(_camera.Zoom);
+        var visible = IsEffectivelyVisible && target < 3 && map.Width > 0
+            ? _tiles.Keys.Where(s => TileRect(s,map).Intersects(viewport))
+                .OrderBy(s => ((Vector)(TileRect(s,map).Center - viewport.Center)).Length).ToArray() : [];
+        bool changed = false;
+        var fullResolution = (_preloadFull ? visible : visible.Take(6)).ToHashSet();
+        foreach (var section in _detail.Keys.Where(s => _detail[s].Level < target || !visible.Contains(s) ||
+            _detail[s].Level==0 && !fullResolution.Contains(s)).ToArray())
+        {
+            _detail.Remove(section,out var tile); Park(section,tile!); changed = true;
+        }
+        foreach (var section in visible)
+        {
+            var current = _detail.GetValueOrDefault(section) ?? _tiles[section];
+            for (int level=fullResolution.Contains(section)?target:Math.Max(target,1);level<current.Level;level++)
+            {
+                if (TakeIdle((section,level)) is not {} cached) continue;
+                if (_detail.Remove(section,out var old)) Park(section,old);
+                _detail[section]=cached;
+                changed=true;
+                break;
+            }
+        }
+        if (changed) InvalidateVisual();
+        // Refine all visible tiles one tier at a time; bound the largest tier on wide displays.
+        for (int level=2; level>=target; level--)
+        for (int i=0; i<visible.Length; i++)
+        {
+            var section=visible[i];
+            var current=_detail.GetValueOrDefault(section) ?? _tiles[section];
+            if (level==0 && !fullResolution.Contains(section)) continue;
+            if (level < current.Level && !missing.Contains((section,level)))
+                return (section,level);
+        }
+        return null;
     }
     internal static WriteableBitmap CreateTile(VisualModelTexture texture)
     {
@@ -191,11 +408,13 @@ internal sealed class BotwMapSelector : Control
         using var clip=context.PushClip(new Rect(Bounds.Size));var map=MapRect;
         foreach(string section in BotwMapSources.Sections)
         {
-            int col=section[0]-'A',row=section[2]-'1';var rect=new Rect(map.X+col*map.Width/10,map.Y+row*map.Height/8,map.Width/10,map.Height/8);
+            var rect=TileRect(section,map);
             if(!rect.Intersects(new Rect(Bounds.Size)))continue;
-            if(_tiles.TryGetValue(section,out var image))context.DrawImage(image,new Rect(image.Size),rect);
-            if (IsDimmed(section)) context.FillRectangle(UnchangedWash,rect);
-            if(!_available.Contains(section))context.FillRectangle(new SolidColorBrush(Color.FromArgb(170,0,0,0)),rect);
+            if((_detail.GetValueOrDefault(section) ?? _tiles.GetValueOrDefault(section)) is {} tile)
+                context.DrawImage(tile.Image,new Rect(tile.Image.Size),rect);
+            else context.FillRectangle(PendingTile,rect);
+            if (_catalogReady && IsDimmed(section)) context.FillRectangle(UnchangedWash,rect);
+            if(_catalogReady && !_available.Contains(section))context.FillRectangle(new SolidColorBrush(Color.FromArgb(170,0,0,0)),rect);
             if(section==Section || section==_hover)context.FillRectangle(new SolidColorBrush(Color.FromArgb(45,100,200,255)),rect);
             context.DrawRectangle(null,new Pen(section==Section?Brushes.DeepSkyBlue:new SolidColorBrush(Color.FromArgb(100,170,210,220)),section==Section?2:1),rect);
             var text=new FormattedText(section,System.Globalization.CultureInfo.InvariantCulture,FlowDirection.LeftToRight,Typeface.Default,12,Brushes.White);
@@ -265,7 +484,7 @@ internal sealed class BotwMapSelector : Control
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);var point=e.GetPosition(this);
-        if(_dragging){if(Math.Abs(point.X-_down.X)+Math.Abs(point.Y-_down.Y)>4)_moved=true;if(_moved)_pan+=point-_last;_last=point;}
+        if(_dragging){if(Math.Abs(point.X-_down.X)+Math.Abs(point.Y-_down.Y)>4)_moved=true;if(_moved && MapScale>0){_camera.Center-=(point-_last)/MapScale; InvalidateMapView();}_last=point;}
         var pin=_dragging?null:PinAt(point);
         if(pin!=_hoverPin){_hoverPin=pin;ToolTip.SetTip(this,pin?.Label);}
         var world=WorldAt(point);_hover=BotwMapSources.SectionAt(world.X,world.Y);InvalidateVisual();
@@ -278,6 +497,13 @@ internal sealed class BotwMapSelector : Control
     protected override void OnPointerExited(PointerEventArgs e){_hover=null;_hoverPin=null;ToolTip.SetTip(this,null);InvalidateVisual();base.OnPointerExited(e);}
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
     {
-        base.OnPointerWheelChanged(e);var point=e.GetPosition(this);var world=WorldAt(point);_zoom=Math.Clamp(_zoom*Math.Pow(1.2,e.Delta.Y),1,12);_pan+=point-ScreenAt(world);InvalidateVisual();e.Handled=true;
+        base.OnPointerWheelChanged(e);
+        if(MapScale<=0)return;
+        var point=e.GetPosition(this);
+        var offset=point-new Rect(Bounds.Size).Center;
+        double oldScale=MapScale;
+        _camera.Zoom=Math.Clamp(_camera.Zoom*Math.Pow(1.2,e.Delta.Y),1,MaxZoom);
+        _camera.Center+=offset/oldScale-offset/MapScale;
+        InvalidateMapView();e.Handled=true;
     }
 }

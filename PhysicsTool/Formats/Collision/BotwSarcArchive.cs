@@ -7,6 +7,7 @@ internal sealed class BotwSarcArchive
 {
     private readonly byte[] _data;
     private string? _indexedPath;
+    private Dictionary<string, BotwSarcEntry>? _nameIndex;
 
     private BotwSarcArchive(byte[] data, bool littleEndian, IReadOnlyList<BotwSarcEntry> entries)
     {
@@ -18,7 +19,20 @@ internal sealed class BotwSarcArchive
     public bool LittleEndian { get; }
     public IReadOnlyList<BotwSarcEntry> Entries { get; }
 
-    public static BotwSarcArchive Open(string path) => Parse(File.ReadAllBytes(path));
+    public static BotwSarcArchive Open(string path) => ParseOwned(File.ReadAllBytes(path));
+
+    // Only containers with repeated name lookups need the extra index. Preserve
+    // the first match for archives with duplicate or case-variant entry names.
+    internal BotwSarcEntry? FindEntry(string name)
+    {
+        if (_nameIndex == null)
+        {
+            var index = new Dictionary<string, BotwSarcEntry>(Entries.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in Entries) index.TryAdd(entry.Name, entry);
+            Interlocked.CompareExchange(ref _nameIndex, index, null);
+        }
+        return _nameIndex.GetValueOrDefault(name);
+    }
 
     public static BotwSarcArchive OpenIndexed(string path)
     {
@@ -41,6 +55,13 @@ internal sealed class BotwSarcArchive
     public static BotwSarcArchive Parse(ReadOnlySpan<byte> source)
     {
         var data = source.StartsWith("Yaz0"u8) ? BotwYaz0.Decode(source) : source.ToArray();
+        return ParseIndex(data, data.Length);
+    }
+
+    // Use only for a fresh buffer that has no other owner.
+    internal static BotwSarcArchive ParseOwned(byte[] data)
+    {
+        if (data.AsSpan().StartsWith("Yaz0"u8)) data = BotwYaz0.Decode(data);
         return ParseIndex(data, data.Length);
     }
 
@@ -104,6 +125,12 @@ internal sealed class BotwSarcArchive
     public ReadOnlyMemory<byte> Read(BotwSarcEntry entry)
     {
         if (_indexedPath == null) return new(_data, entry.Offset, entry.Length);
+        return ReadBytes(entry);
+    }
+
+    internal byte[] ReadBytes(BotwSarcEntry entry)
+    {
+        if (_indexedPath == null) return _data.AsSpan(entry.Offset, entry.Length).ToArray();
         using var stream = File.OpenRead(_indexedPath);
         stream.Position = entry.Offset;
         var bytes = new byte[entry.Length]; stream.ReadExactly(bytes);

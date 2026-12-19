@@ -98,6 +98,7 @@ public sealed partial class MainWindow
             {
                 var result = await Task.Run(() => conversion.Export(path, options));
                 _status.Text = $"Converted and reopened {System.IO.Path.GetFileName(path)} ({result.Entries} {(conversion.Target is PhysicsConversionTarget.Hkcl or PhysicsConversionTarget.Bphcl ? "cloths" : "helper groups")}).";
+                if (options.BotwFixes is { Count: > 0 } fixes) _status.Text += $" Applied {fixes.Count} BotW adjustments.";
                 if (conversion.Target == PhysicsConversionTarget.Hkcl)
                 {
                     try { (DesktopPreferences.Load() with { ConversionPlatform = options.Platform }).Save(); }

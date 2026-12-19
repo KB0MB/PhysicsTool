@@ -29,19 +29,19 @@ internal sealed partial class BotwActorResources
     public byte[]? PhysicsParameters { get; private set; }
     public string? PhysicsParametersPath { get; private set; }
 
-    public BotwActorResources(string path, IEnumerable<string>? roots = null, string? actorEntry = null)
+    public BotwActorResources(string path, IEnumerable<string>? roots = null, string? actorEntry = null, bool allowModelLess = false)
     {
         SourcePath = Path.GetFullPath(path);
         SourceEntry = actorEntry;
         IsTotk = path.EndsWith(".pack.zs", StringComparison.OrdinalIgnoreCase);
         ActorName = IsTotk ? Path.GetFileName(path)[..^8] : Path.GetFileNameWithoutExtension(actorEntry ?? path);
         var availableRoots = TotkResourceCompression.Roots(path).Concat(roots ?? []).ToArray();
-        var archive = IsTotk ? BotwSarcArchive.Parse(_totkCompression.Decode(File.ReadAllBytes(path), availableRoots)) : BotwSarcArchive.OpenIndexed(path);
+        var archive = IsTotk ? BotwSarcArchive.ParseOwned(_totkCompression.Decode(File.ReadAllBytes(path), availableRoots)) : BotwSarcArchive.OpenIndexed(path);
         if (actorEntry != null)
         {
             _container = archive;
             var entry = archive.Entries.FirstOrDefault(e => e.Name == actorEntry) ?? throw new InvalidDataException("The selected actor is not in this archive.");
-            _pack = BotwSarcArchive.Parse(archive.Read(entry).Span);
+            _pack = BotwSarcArchive.ParseOwned(archive.ReadBytes(entry));
         }
         else _pack = archive;
         _entries = _pack.Entries.ToDictionary(e => e.Name.Replace('\\', '/'), StringComparer.OrdinalIgnoreCase);
@@ -66,7 +66,7 @@ internal sealed partial class BotwActorResources
             }
         }
         AddRoot(Path.GetDirectoryName(SourcePath)!);
-        if (IsTotk) ReadTotkReferences(); else ReadReferences();
+        if (IsTotk) ReadTotkReferences(allowModelLess); else ReadReferences();
     }
 
     private void AddRoot(string path)
@@ -82,9 +82,9 @@ internal sealed partial class BotwActorResources
         var relative = relativePath.Replace('\\', '/').TrimStart('/');
         if (Path.IsPathRooted(relative) || relative.Split('/').Any(p => p is ".." or "."))
             throw new InvalidDataException("An actor resource has an unsafe relative path.");
-        if (_entries.TryGetValue(relative, out var entry)) return _pack.Read(entry).ToArray();
-        if (_container?.Entries.FirstOrDefault(e => e.Name.Equals(relative, StringComparison.OrdinalIgnoreCase)) is { } embedded)
-            return _container.Read(embedded).ToArray();
+        if (_entries.TryGetValue(relative, out var entry)) return _pack.ReadBytes(entry);
+        if (_container?.FindEntry(relative) is { } embedded)
+            return _container.ReadBytes(embedded);
         foreach (var root in _roots)
         {
             var candidate = Path.GetFullPath(Path.Combine(root, relative));
@@ -96,25 +96,34 @@ internal sealed partial class BotwActorResources
                 if (File.Exists(candidate + ".zs")) return _totkCompression.Decode(File.ReadAllBytes(candidate + ".zs"), _roots);
                 continue;
             }
-            var titlePath = Path.Combine(root, "Pack", "TitleBG.pack");
-            if (!_titleArchives.TryGetValue(titlePath, out var title))
-            {
-                title = null;
-                if (File.Exists(titlePath))
-                {
-                    try
-                    {
-                        title = BotwSarcArchive.OpenIndexed(titlePath);
-                        if (title.LittleEndian != IsSwitch) { Warnings.Add("Skipped TitleBG.pack from a different game platform."); title = null; }
-                    }
-                    catch (Exception ex) { Warnings.Add("TitleBG.pack: " + UserFacingExceptionFormatter.Format(ex)); }
-                }
-                _titleArchives[titlePath] = title;
-            }
-            if (title?.Entries.FirstOrDefault(e => e.Name.Equals(relative, StringComparison.OrdinalIgnoreCase)) is { } titleEntry)
-                return title.Read(titleEntry).ToArray();
+            var title = GetTitleArchive(root);
+            if (title?.FindEntry(relative) is { } titleEntry)
+                return title.ReadBytes(titleEntry);
         }
         return null;
+    }
+
+    private BotwSarcArchive? GetTitleArchive(string root)
+    {
+        var path = Path.Combine(root, "Pack", "TitleBG.pack");
+        if (_titleArchives.TryGetValue(path, out var cached)) return cached;
+
+        BotwSarcArchive? title = null;
+        if (File.Exists(path))
+        {
+            try
+            {
+                var archive = BotwSarcArchive.OpenIndexed(path);
+                if (archive.LittleEndian == IsSwitch) title = archive;
+                else Warnings.Add("Skipped TitleBG.pack from a different game platform.");
+            }
+            catch (Exception ex)
+            {
+                Warnings.Add("TitleBG.pack: " + UserFacingExceptionFormatter.Format(ex));
+            }
+        }
+        _titleArchives[path] = title;
+        return title;
     }
 
     public byte[]? ReadModel(string resource, string suffix = "")
@@ -164,11 +173,7 @@ internal sealed partial class BotwActorResources
             {
                 var resource = data.Objects.FirstOrDefault(o => o.Hash == BotwAampWriter.Crc32("Base"))?.Find("Folder")?.AsString();
                 if (string.IsNullOrEmpty(resource)) continue;
-                foreach (var unit in data.FindChild("Unit")?.Objects ?? Enumerable.Empty<AampReadObject>())
-                {
-                    var name = unit.Find("UnitName")?.AsString();
-                    if (!string.IsNullOrEmpty(name)) Models.Add(new(resource, name, unit.Find("BindBone")?.AsString() ?? ""));
-                }
+                AddModelUnits(Models,data,ActorName,resource);
             }
         }
         var asList = Parameters("ASList", Link("ASUser", "ASList", ".baslist"), "baslist");
@@ -211,7 +216,19 @@ internal sealed partial class BotwActorResources
         // Some packs omit the optional profile link but still embed their setup files.
         foreach (var file in _entries.Keys.Where(k => k.EndsWith(".hkcl") || k.EndsWith(".bphyssb") || k.EndsWith(".hkrg")))
             if (!PhysicsFiles.Contains(file, StringComparer.OrdinalIgnoreCase)) PhysicsFiles.Add(file);
-        if (Models.Count == 0) throw new InvalidDataException("This actor has no viewable model reference in its model list.");
+        if (Models.Count == 0) throw new InvalidDataException($"{ActorName} has no viewable model reference in its model list.");
+    }
+
+    internal static void AddModelUnits(List<BotwActorModelReference> models, AampReadList data, string actor, string resource)
+    {
+        var units = data.FindChild("Unit")?.Objects;
+        // Some BotW equipment (including Guardian Shield+ and ++) only specifies
+        // Base.Folder. Its BFRES model has the same name as the actor and folder.
+        if (units is not { Count: > 0 } && resource == actor && actor.StartsWith("Weapon_",StringComparison.Ordinal))
+            models.Add(new(resource,resource,""));
+        foreach (var unit in units ?? [])
+            if (unit.Find("UnitName")?.AsString() is { Length: > 0 } name)
+                models.Add(new(resource,name,unit.Find("BindBone")?.AsString() ?? ""));
     }
 
     internal static IEnumerable<AampReadObject> Objects(AampReadList? list)

@@ -46,7 +46,11 @@ internal static class BotwShrineMap
         // The unused DLC template has no retail message. The actual Final Trial is a separate MainFieldDungeon.
         var displayNames=available.ToDictionary(id=>id,id=>names.GetValueOrDefault(id,id switch
         {
-            "Dungeon136" => "Unused Shrine Template", BotwMapSources.FinalTrial => "Final Trial", _ => id
+            "Dungeon136" => "Unused Shrine Template", BotwMapSources.FinalTrial => "Final Trial",
+            BotwMapSources.Ruta => "Divine Beast Vah Ruta",
+            BotwMapSources.Medoh => "Divine Beast Vah Medoh",
+            BotwMapSources.Rudania => "Divine Beast Vah Rudania",
+            BotwMapSources.Naboris => "Divine Beast Vah Naboris", _ => id
         }));
         var bytes=Resource(sources,"Map/MainField/Static.smubin","Bootup.pack");
         if(bytes!=null && Byml.FromBinary(BotwMapDocument.Decode(bytes)).GetMap().TryGetValue("LocationMarker",out var markers))
@@ -68,7 +72,7 @@ internal static class BotwShrineMap
             .ThenBy(e=>e.Name,StringComparer.OrdinalIgnoreCase).ThenBy(e=>e.Dungeon,StringComparer.Ordinal).ToArray(),pins.ToArray());
     }
     // MSBT labels index strings in TXT2; offsets in both sections are relative to their payload.
-    private static Dictionary<string,string> ShrineNames(byte[] b)
+    internal static Dictionary<string,string> ShrineNames(byte[] b)
     {
         var result=new Dictionary<string,string>();
         if(b.Length<32 || !b.AsSpan().StartsWith("MsgStdBn"u8) || b[12]!=1) return result;

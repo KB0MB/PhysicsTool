@@ -13,7 +13,7 @@ internal static class BotwSectionYaml
         if (string.IsNullOrWhiteSpace(mod)) throw new InvalidOperationException("Choose a mod overlay before saving YAML.");
         var vanilla = BotwMapSources.FindRoots(dump);
         var roots = BotwMapSources.ModRoots(mod);
-        var sources = new BotwMapSources(roots.Concat(vanilla));
+        var sources = BotwMapSources.WithOverlay(roots, vanilla);
         var active = sources.Section(section,layer);
         if (active == null || active.Relative != original.Relative || !active.Bytes.AsSpan().SequenceEqual(original.Bytes))
             throw new IOException("The source layer has changed on disk. Copy your edits and reopen the viewer before saving.");
@@ -37,8 +37,9 @@ internal static class BotwSectionYaml
             throw new InvalidDataException("A new actor HashId already exists in the other layer.");
         bool field = !BotwMapSources.IsIndoor(section);
         string? cemu = field ? BotwMapDocument.CemuMainFieldRoot(mod) : null;
+        var shrine = !little ? BotwMapDocument.CemuShrineTarget(mod, section) : null;
         string folder = cemu ?? roots.FirstOrDefault(r=>active.Entry==null && Path.GetFullPath(Path.Combine(r,active.Relative))==Path.GetFullPath(active.Path)) ?? roots[0];
-        string target = Path.GetFullPath(Path.Combine(folder,active.Relative));
+        string target = shrine?.PathFor(active) ?? Path.GetFullPath(Path.Combine(folder,active.Relative));
         var comparison = OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
         bool Under(string r) => target.StartsWith(BotwMapDocument.ResolveExportPath(r).TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar,comparison);
         if (vanilla.Append(dump).Any(Under) || !string.Equals(target,BotwMapDocument.ResolveExportPath(target),comparison))
@@ -51,6 +52,7 @@ internal static class BotwSectionYaml
             doc.ExportCemuMainField(mod,dump,confirmed,old,previous);
             if(doc.LastTransferCount!=0) edited=edited with {Bytes=File.ReadAllBytes(target)};
         }
+        else if (shrine != null) doc.ExportCemuShrine(mod, dump);
         else
         {
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);

@@ -8,12 +8,14 @@ internal static class BotwMapMarker
     private static readonly VisualModelMesh Cube = CreateCube();
     internal static bool IsMarker(VisualModelMesh mesh) => mesh.Material.ShaderModel == VisualModelShaderModel.EditorMarker;
 
-    internal static void Add(VisualModelData model, BotwMapActor actor)
+    internal static void Add(VisualModelData model, BotwMapActor actor) => Add(model, actor.Index, actor.Name, actor.Matrix);
+
+    internal static void Add(VisualModelData model, int index, string name, Matrix4x4 matrix)
     {
         // Ice Spear uses a two-unit Area box and one-unit boxes for other model-less actors.
-        float size = actor.Name == "Area" ? 2.00002f : 1.00001f;
-        ShrineSceneAssets.AddMesh(model, Cube, Matrix4x4.CreateScale(size) * actor.Matrix,
-            actor.Index + ":" + actor.Name + "/EditorMarker");
+        float size = name == "Area" ? 2.00002f : 1.00001f;
+        ShrineSceneAssets.AddMesh(model, Cube, Matrix4x4.CreateScale(size) * matrix,
+            index + ":" + name + "/EditorMarker");
     }
 
     private static VisualModelMesh CreateCube()

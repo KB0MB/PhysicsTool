@@ -9,8 +9,27 @@ internal static class SimulationAuditChecks
     private static void Require(bool value, string message) { if (!value) throw new InvalidOperationException(message); }
     private static bool Finite(Vector3 p) => float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z);
 
+    private static void ColliderFrameIsolation()
+    {
+        var source = new ParticlePreviewData { Gravity = Vector3.Zero, SimulationSubSteps = 2 };
+        source.Particles.Add(new() { Index = 0, Position = new(.1f, 0, 0), InverseMass = 1, CollisionMask = 1 });
+        source.Colliders.Add(new() { Index = 0, BoneIndex = 2, CollisionBit = 0, Radius = .3f,
+            Kind = ColliderPreviewKind.Sphere, TransformOrigin = Vector3.Zero });
+        var solver = new HkclPreviewSimulator(source);
+        solver.SetInputBoneDeltas(new Dictionary<int, Matrix4x4> { [2] = Matrix4x4.CreateTranslation(2, 0, 0) });
+        solver.Reset();
+        solver.Step(1f / 60);
+        var animated = solver.GetColliderPoses()[0];
+        solver.SetInputBoneDeltas(new Dictionary<int, Matrix4x4>());
+        solver.Step(1f / 60);
+        Require(animated.Start.X == 2 && solver.GetColliderPoses()[0].Start == Vector3.Zero,
+            "Collider frame storage leaked into a snapshot or retained a removed bone transform");
+        Require(solver.GetPositions()[0].X >= .299f, "Rest collider was not restored after animation");
+    }
+
     public static void TaperedContacts()
     {
+        ColliderFrameIsolation();
         var shape = new ColliderPreviewShape { Index = 0, CollisionBit = 0, BoneIndex = -1,
             Kind = ColliderPreviewKind.TaperedCapsule, Start = Vector3.Zero, End = new(0, 2, 0), Radius = .25f, EndRadius = .75f };
         var profile = CapsuleProfile.Create(shape);

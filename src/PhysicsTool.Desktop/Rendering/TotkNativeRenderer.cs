@@ -1,6 +1,4 @@
 using System.Numerics;
-using System.Runtime.CompilerServices;
-using System.Text.RegularExpressions;
 using HKCLTool;
 using Silk.NET.OpenGL;
 
@@ -8,124 +6,113 @@ namespace PhysicsTool.Desktop.Rendering;
 
 internal sealed unsafe class TotkNativeRenderer(GL gl, bool es) : IDisposable
 {
-    private sealed record ProgramState(uint Id, Dictionary<string, int> Locations,
-        List<(string Name, int Unit, TextureTarget Target, uint Texture)> Globals)
-    {
-        internal TotkPreviewMaterial? Material;
-        internal int ParametersHash;
-    }
-    private readonly Dictionary<string, ProgramState> _programs = new(StringComparer.Ordinal);
-    private sealed class Variant { internal int Hash; internal string? Lit, Emissive; }
-    private readonly ConditionalWeakTable<TotkPreviewMaterial, Variant> _variants = new();
+    private NativePrograms<TotkPreviewMaterial>? _cache;
+    private NativePrograms<TotkPreviewMaterial> Programs => _cache ??= new(gl, static (m, e, _) => TotkShaderSource.Defines(m, e), Create);
     private readonly Dictionary<(string Type, uint Color), uint> _fallbacks = new();
-    private ProgramState? _program;
-    internal int CompiledVariants => _programs.Count;
-    internal void ReleaseMaterials() { foreach (var p in _programs.Values) p.Material = null; _variants.Clear(); }
+    private NativeMaterialState? _program;
+    private long _viewPass;
+    private bool _staticPass;
+    internal void BeginPass(bool staticScene) { _staticPass = staticScene; _viewPass++; }
+    internal int CompiledVariants => _cache?.Count ?? 0;
+    internal void ReleaseMaterials() { _program = null; _cache?.ReleaseMaterials(); }
 
-    internal void Bind(TotkPreviewMaterial material, uint[] textures, Matrix4x4 camera, Vector3 direction,
+    internal uint Bind(uint currentProgram, TotkPreviewMaterial material, uint[] textures, Matrix4x4 camera, Vector3 direction,
         Vector3 center, float radius, Vector3 keyLight, int width, int height, bool emission,
-        float directIntensity, float ambientIntensity, float brightness, BotwLightingEnvironment? environment, IconShadowMap? shadow = null)
+        float directIntensity, float ambientIntensity, float brightness, BotwLightingEnvironment? environment, IconShadowMap? shadow = null, bool selected = false)
     {
-        var optionHash = new HashCode();
-        foreach (var p in material.Options) { optionHash.Add(p.Key, StringComparer.Ordinal); optionHash.Add(p.Value); }
-        var variant = _variants.GetOrCreateValue(material); int nextHash = optionHash.ToHashCode();
-        if (variant.Hash != nextHash) { variant.Hash = nextHash; variant.Lit = variant.Emissive = null; }
-        string defines = emission ? variant.Emissive ??= TotkShaderSource.Defines(material, true) : variant.Lit ??= TotkShaderSource.Defines(material, false);
-        if (!_programs.TryGetValue(defines, out var program))
+        var program = Programs.Resolve(material, material.Options, emission, _staticPass);
+        bool consecutive = currentProgram == program.Id && ReferenceEquals(_program, program);
+        _program = program;
+        if (!consecutive) gl.UseProgram(program.Id);
+        program.Bind(gl, 8, material.Parameters);
+        bool bindView = !_staticPass || program.ScenePass != _viewPass;
+        Scalar("ptSelected", selected ? 1 : 0);
+        if (bindView)
         {
-            if (_programs.Count >= 256) { var oldest = _programs.First(); gl.DeleteProgram(oldest.Value.Id); _programs.Remove(oldest.Key); }
-            _programs.Add(defines, program = Create(defines));
+            BindView();
+            program.ScenePass = _viewPass;
         }
-        _program = program; gl.UseProgram(program.Id);
-        var hash = new HashCode();
-        foreach (var parameter in material.Parameters) { hash.Add(parameter.Key, StringComparer.Ordinal); foreach (float value in parameter.Value) hash.Add(value); }
-        int parameterHash = hash.ToHashCode();
-        if (!ReferenceEquals(program.Material, material) || program.ParametersHash != parameterHash)
+        void BindView()
         {
-            foreach (var field in TotkShaderSource.Fields)
+            Scalar("ptBrightness", brightness);
+            var up = Vector3.Normalize(new Vector3(camera.M12, camera.M22, camera.M32));
+            var view = Matrix4x4.CreateLookAt(center + direction * Math.Max(1, radius * 2), center, up);
+            bool perspective = Math.Abs(camera.M44 - 1) > 1e-5f || Math.Abs(camera.M14) + Math.Abs(camera.M24) + Math.Abs(camera.M34) > 1e-5f;
+            if (perspective)
             {
-                float[] values = field.Default;
-                if (field.Name.StartsWith("Mat.", StringComparison.Ordinal) && material.Parameters.TryGetValue(field.Name[4..], out var authored)) values = authored;
-                Set(field.Name, field.Type, values);
+                var x = new Vector3(camera.M11, camera.M21, camera.M31);
+                var y = new Vector3(camera.M12, camera.M22, camera.M32);
+                float sx = x.Length(), sy = y.Length(); x /= sx; y /= sy;
+                var z = -new Vector3(camera.M14, camera.M24, camera.M34);
+                view = new(x.X, y.X, z.X, 0, x.Y, y.Y, z.Y, 0, x.Z, y.Z, z.Z, 0, camera.M41/sx, camera.M42/sy, -camera.M44, 1);
             }
-            program.Material = material; program.ParametersHash = parameterHash;
+            Matrix4x4.Invert(view, out var invView);
+            var projection = invView * camera;
+            Matrix("Context.cView", view, true); Matrix("Context.cViewInv", invView, true);
+            Matrix("Context.cViewProj", camera, false); Matrix("Context.cProj", projection, false);
+            Matrix("ShpMtx.cTransform", Matrix4x4.Identity, true);
+            Vector("Context.cFrameBuffer", width, height, 1f/width, 1f/height);
+            Vector("Context.cNearFar", .01f, 10000, 100, .0001f);
+            Vector("Context.cFovParams", perspective ? 1 / Math.Abs(projection.M11) : 1,
+                perspective ? 1 / Math.Abs(projection.M22) : 1, 1, 1);
+            var light = Vector3.TransformNormal(-keyLight, view);
+            Vector("Env.LightDirection0", light.X, light.Y, light.Z, 0);
+            Vector("Env.LightDirection0World", -keyLight.X, -keyLight.Y, -keyLight.Z, 0);
+            environment ??= BotwLightingEnvironment.Preview;
+            var direct = environment.Direct * directIntensity;
+            // Reference-calibrated icon key normalization for TotK's forward pass.
+            // Keep the editor brightness and the shared BotW palette unchanged.
+            if (environment == BotwLightingEnvironment.IconCapture) direct *= new Vector3(1.3f, 1.3f, 1);
+            Vector("Env.LightColor0", direct.X, direct.Y, direct.Z, 1);
+            var sky = environment.Sky * ambientIntensity; var ground = environment.Ground * ambientIntensity;
+            if (environment == BotwLightingEnvironment.IconCapture)
+            {
+                // These slots are analyzed screen-space ambient colors, not the raw
+                // hemisphere endpoints. Use integrated preview fill until the native
+                // analyzer is available; feeding raw sky here paints the icon blue.
+                sky = ground = (environment.Sky + environment.Ground) * (.5f * 80f / 255 * ambientIntensity);
+            }
+            Scalar("ptSceneShading[20]", 1); Scalar("ptSceneShading[21]", shadow == null ? 0 : 1);
+            Scalar("ptSceneShading[36]", sky.X); Scalar("ptSceneShading[37]", sky.Y); Scalar("ptSceneShading[38]", sky.Z);
+            Scalar("ptSceneShading[40]", ground.X); Scalar("ptSceneShading[41]", ground.Y); Scalar("ptSceneShading[42]", ground.Z);
+            // Both preview and map supply one comparison layer. The local map
+            // must fade before reaching the clamped edge of its coverage.
+            foreach (string channel in new[] { "depth_shadow", "proj_shadow", "world_shadow", "skyocclusion" })
+                Scalar("SceneMat.p_dynamic_" + channel + "_off", 1);
+            Scalar("SceneMat.p_dynamic_depth_shadow_off", shadow == null ? 1 : 0);
+            Scalar("SceneMat.p_dynamic_depth_shadow_scale", 1);
+            Vector("Context.cShadowParam1", 100000, 100000, 100000, 0);
+            var shadowTransform = shadow == null ? Matrix4x4.Identity : invView * shadow.Camera *
+                Matrix4x4.CreateScale(.5f) * Matrix4x4.CreateTranslation(.5f, .5f, .5f);
+            for (int i = 0; i < 4; i++) Matrix($"Context.cCascadeMtx[{i}]", shadowTransform, false);
+            if (_staticPass && shadow != null)
+                Vector("Env.DepthShadowFade0", .04f, -3.2f, 0, 0);
+            else Vector("Env.DepthShadowFade0", 0, 0, 0, 0);
+            Vector("Env.DepthShadowPcf", 1f / IconShadowMap.Size, 1f / IconShadowMap.Size, 0, 0);
+            gl.Uniform4(Location("Env.DepthShadowCascadeInfo"), 1, 1, 0, 0);
+            Matrix("Context.cProjectionTexMtx0", Matrix4x4.Identity, true);
+            Vector("Env.EnvironmentMaskParam0", 0, 0, 0, 0);
+            Vector("Env.EnvironmentMaskParam2", 1, 0, 0, 0);
+            Vector("Env.MinusFieldTint", 0, 0, 1, 0);
+            Vector("Env.MinusFieldRect", 0, 0, 0, 0);
+            Vector("Env.InscatterDist", 0, 0, 0, 0);
+            Vector("Env.InscatterParam", 1, 1, 0, 0);
+            Vector("Env.HazeDist", 0, 0, 0, 0);
+            Vector("Env.HazeColor", 0, 0, 0, 0);
+            Vector("Env.GroundFog", 0, 0, 0, 0);
+            Vector("Env.Fog2Color", 0, 0, 0, 0); Vector("Env.Fog3Color", 0, 0, 0, 0);
         }
-        Scalar("ptBrightness", brightness);
-        var up = Vector3.Normalize(new Vector3(camera.M12, camera.M22, camera.M32));
-        var view = Matrix4x4.CreateLookAt(center + direction * Math.Max(1, radius * 2), center, up);
-        bool perspective = Math.Abs(camera.M44 - 1) > 1e-5f || Math.Abs(camera.M14) + Math.Abs(camera.M24) + Math.Abs(camera.M34) > 1e-5f;
-        if (perspective)
-        {
-            var x = new Vector3(camera.M11, camera.M21, camera.M31);
-            var y = new Vector3(camera.M12, camera.M22, camera.M32);
-            float sx = x.Length(), sy = y.Length(); x /= sx; y /= sy;
-            var z = -new Vector3(camera.M14, camera.M24, camera.M34);
-            view = new(x.X, y.X, z.X, 0, x.Y, y.Y, z.Y, 0, x.Z, y.Z, z.Z, 0, camera.M41/sx, camera.M42/sy, -camera.M44, 1);
-        }
-        Matrix4x4.Invert(view, out var invView);
-        var projection = invView * camera;
-        Matrix("Context.cView", view, true); Matrix("Context.cViewInv", invView, true);
-        Matrix("Context.cViewProj", camera, false); Matrix("Context.cProj", projection, false);
-        Matrix("ShpMtx.cTransform", Matrix4x4.Identity, true);
-        Vector("Context.cFrameBuffer", width, height, 1f/width, 1f/height);
-        Vector("Context.cNearFar", .01f, 10000, 100, .0001f);
-        Vector("Context.cFovParams", perspective ? 1 / Math.Abs(projection.M11) : 1,
-            perspective ? 1 / Math.Abs(projection.M22) : 1, 1, 1);
-        var light = Vector3.TransformNormal(-keyLight, view);
-        Vector("Env.LightDirection0", light.X, light.Y, light.Z, 0);
-        Vector("Env.LightDirection0World", -keyLight.X, -keyLight.Y, -keyLight.Z, 0);
-        environment ??= BotwLightingEnvironment.Preview;
-        var direct = environment.Direct * directIntensity;
-        // Reference-calibrated icon key normalization for TotK's forward pass.
-        // Keep the editor brightness and the shared BotW palette unchanged.
-        if (environment == BotwLightingEnvironment.IconCapture) direct *= new Vector3(1.3f, 1.3f, 1);
-        Vector("Env.LightColor0", direct.X, direct.Y, direct.Z, 1);
-        var sky = environment.Sky * ambientIntensity; var ground = environment.Ground * ambientIntensity;
-        if (environment == BotwLightingEnvironment.IconCapture)
-        {
-            // These slots are analyzed screen-space ambient colors, not the raw
-            // hemisphere endpoints. Use integrated preview fill until the native
-            // analyzer is available; feeding raw sky here paints the icon blue.
-            sky = ground = (environment.Sky + environment.Ground) * (.5f * 80f / 255 * ambientIntensity);
-        }
-        Scalar("ptSceneShading[20]", 1); Scalar("ptSceneShading[21]", shadow == null ? 0 : 1);
-        Scalar("ptSceneShading[36]", sky.X); Scalar("ptSceneShading[37]", sky.Y); Scalar("ptSceneShading[38]", sky.Z);
-        Scalar("ptSceneShading[40]", ground.X); Scalar("ptSceneShading[41]", ground.Y); Scalar("ptSceneShading[42]", ground.Z);
-        // The icon preview supplies one actor shadow cascade, but no world shadow maps.
-        foreach (string channel in new[] { "depth_shadow", "proj_shadow", "world_shadow", "skyocclusion" })
-            Scalar("SceneMat.p_dynamic_" + channel + "_off", 1);
-        Scalar("SceneMat.p_dynamic_depth_shadow_off", shadow == null ? 1 : 0);
-        Scalar("SceneMat.p_dynamic_depth_shadow_scale", 1);
-        Vector("Context.cShadowParam1", 100000, 100000, 100000, 0);
-        var shadowTransform = shadow == null ? Matrix4x4.Identity : invView * shadow.Camera *
-            Matrix4x4.CreateScale(.5f) * Matrix4x4.CreateTranslation(.5f, .5f, .5f);
-        for (int i = 0; i < 4; i++) Matrix($"Context.cCascadeMtx[{i}]", shadowTransform, false);
-        Vector("Env.DepthShadowFade0", 0, 0, 0, 0);
-        Vector("Env.DepthShadowPcf", 1f / IconShadowMap.Size, 1f / IconShadowMap.Size, 0, 0);
-        gl.Uniform4(Location("Env.DepthShadowCascadeInfo"), 1, 1, 0, 0);
-        Matrix("Context.cProjectionTexMtx0", Matrix4x4.Identity, true);
-        Vector("Env.EnvironmentMaskParam0", 0, 0, 0, 0);
-        Vector("Env.EnvironmentMaskParam2", 1, 0, 0, 0);
-        Vector("Env.MinusFieldTint", 0, 0, 1, 0);
-        Vector("Env.MinusFieldRect", 0, 0, 0, 0);
-        Vector("Env.InscatterDist", 0, 0, 0, 0);
-        Vector("Env.InscatterParam", 1, 1, 0, 0);
-        Vector("Env.HazeDist", 0, 0, 0, 0);
-        Vector("Env.HazeColor", 0, 0, 0, 0);
-        Vector("Env.GroundFog", 0, 0, 0, 0);
-        Vector("Env.Fog2Color", 0, 0, 0, 0); Vector("Env.Fog3Color", 0, 0, 0, 0);
-        for (int i = 0; i < 8; i++)
+        foreach (int i in program.TextureUnits)
         {
             gl.ActiveTexture((TextureUnit)((int)TextureUnit.Texture0 + i));
             gl.BindTexture(TextureTarget.Texture2D, textures[i] == 0 ? Fallback("sampler2D", i == 2 ? 0xffff8080u : 0xffffffffu) : textures[i]);
-            gl.Uniform1(Location($"cTexture{i}"), i);
         }
-        foreach (var binding in program.Globals)
+        if (!consecutive) foreach (var binding in program.Globals)
         {
             gl.ActiveTexture((TextureUnit)((int)TextureUnit.Texture0 + binding.Unit));
             gl.BindTexture(binding.Target, binding.Name == "cTex_DepthShadowCascade" && shadow != null ? shadow.Texture : binding.Texture);
-            gl.Uniform1(Location(binding.Name), binding.Unit);
         }
+        return program.Id;
     }
     private int Location(string name)
     {
@@ -134,33 +121,16 @@ internal sealed unsafe class TotkNativeRenderer(GL gl, bool es) : IDisposable
     }
     private void Scalar(string name, float value) => gl.Uniform1(Location(name), value);
     private void Vector(string name, float x, float y, float z, float w) => gl.Uniform4(Location(name), x, y, z, w);
-    private void Set(string name, string type, float[] v)
-    {
-        int location = Location(name); if (location < 0 || v.Length == 0) return;
-        fixed (float* p = v)
-        {
-            switch (type)
-            {
-                case "float": gl.Uniform1(location, v[0]); break;
-                case "int": gl.Uniform1(location, (int)v[0]); break;
-                case "ivec4" when v.Length >= 4: gl.Uniform4(location, (int)v[0], (int)v[1], (int)v[2], (int)v[3]); break;
-                case "vec2" when v.Length >= 2: gl.Uniform2(location, 1, p); break;
-                case "vec3" when v.Length >= 3: gl.Uniform3(location, 1, p); break;
-                case "vec4" when v.Length >= 4: gl.Uniform4(location, 1, p); break;
-                case "mat2x4" when v.Length >= 8: gl.UniformMatrix2x4(location, 1, false, p); break;
-                case "mat3x4" when v.Length >= 12: gl.UniformMatrix3x4(location, 1, false, p); break;
-            }
-        }
-    }
     private void Matrix(string name, Matrix4x4 value, bool affine)
     {
         value = Matrix4x4.Transpose(value);
         if (affine) gl.UniformMatrix3x4(Location(name), 1, false, (float*)&value);
         else gl.UniformMatrix4(Location(name), 1, false, (float*)&value);
     }
-    private ProgramState Create(string defines)
+    private NativeMaterialState Create(string defines)
     {
-        string vsSource = TotkShaderSource.Build("Material.vert", defines, es), fsSource = TotkShaderSource.Build("Material.frag", defines, es);
+        string vsSource = TotkShaderSource.Build("Material.vert", defines, es);
+        string fsSource = TotkShaderSource.Build("Material.frag", defines, es);
         uint vs = Compile(ShaderType.VertexShader, vsSource), fs = 0, id = 0;
         try
         {
@@ -168,18 +138,23 @@ internal sealed unsafe class TotkNativeRenderer(GL gl, bool es) : IDisposable
             id = gl.CreateProgram(); gl.AttachShader(id, vs); gl.AttachShader(id, fs);
             string[] attrs = ["aPosition", "aNormal", "aTexCoord0", "aTexCoord1", "unused2", "unused3", "unused4", "aTangent", "aColor"];
             for (uint i = 0; i < attrs.Length; i++) gl.BindAttribLocation(id, i, attrs[i]);
+            gl.BindAttribLocation(id, 10, "ptInstance");
             gl.LinkProgram(id); gl.GetProgram(id, ProgramPropertyARB.LinkStatus, out int linked);
             if (linked == 0) throw new InvalidOperationException("TotK native shader link: " + gl.GetProgramInfoLog(id));
             var globals = new List<(string, int, TextureTarget, uint)>(); int unit = 8;
-            foreach (var group in Regex.Matches(vsSource + fsSource, @"uniform\s+(sampler\w+)\s+(\w+)\s*;").Cast<Match>().GroupBy(m => m.Groups[2].Value))
+            foreach (var (name, type) in TotkShaderSource.GlobalSamplers())
             {
-                string name = group.Key, type = group.First().Groups[1].Value;
-                if (Regex.IsMatch(name, @"^cTexture[0-7]$") || gl.GetUniformLocation(id, name) < 0) continue;
+                if (gl.GetUniformLocation(id, name) < 0) continue;
                 if (unit >= gl.GetInteger(GLEnum.MaxTextureImageUnits)) throw new NotSupportedException("TotK material exceeds GPU sampler limit.");
                 uint color = name.Contains("White") || name.Contains("Shadow") ? 0xffffffffu : 0u;
                 globals.Add((name, unit++, Target(type), Fallback(type, color)));
             }
-            return new(id, new(), globals);
+            // The linker removes most fields for a given variant. Resolve the
+            // remaining material keys once, not once per visible actor per frame.
+            var program = new NativeMaterialState(id, new(), globals);
+            foreach (var field in TotkShaderSource.Fields)
+                program.Add(gl.GetUniformLocation(id, field.Name), field.Name, field.Type, field.Default);
+            return program;
         }
         catch { if (id != 0) gl.DeleteProgram(id); throw; }
         finally { gl.DeleteShader(vs); if (fs != 0) gl.DeleteShader(fs); }
@@ -221,8 +196,8 @@ internal sealed unsafe class TotkNativeRenderer(GL gl, bool es) : IDisposable
     }
     public void Dispose()
     {
-        foreach (var p in _programs.Values) gl.DeleteProgram(p.Id);
+        _cache?.Dispose();
         foreach (uint t in _fallbacks.Values) gl.DeleteTexture(t);
-        _programs.Clear(); _fallbacks.Clear();
+        _fallbacks.Clear();
     }
 }

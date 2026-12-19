@@ -30,7 +30,7 @@ internal sealed class BphysicsExportWindow : PhysicsSettingsWindow
         Heading("TotK cloth reactions");
         var import = new Button { Content = "Read TotK actor...", Name = "ImportClothReactions" }; Fields.Children.Add(import);
         Fields.Children.Add(_importStatus);
-        Fields.Children.Add(new TextBlock { Text = "TotK reactions vary with speed. BotW stores one wind profile per cloth. Matched base bones are copied; a sampled frequency can be used as a starting point. Drag, wind limits and sub-wind still need in-game tuning.", TextWrapping = TextWrapping.Wrap });
+        Fields.Children.Add(new TextBlock { Text = "BotW stores one wind profile per cloth. Import matches base bones. Gentle armor wind limits drag by cloth mass and reduces sub-wind using the lowest-speed reaction.", TextWrapping = TextWrapping.Wrap });
         import.Click += async (_, _) =>
         {
             if (!import.IsEnabled) return;
@@ -75,6 +75,20 @@ internal sealed class BphysicsExportWindow : PhysicsSettingsWindow
         var dz = Number("SubWindZ", "Direction Z", _document.SubWindDirection.Z, -1, 1);
         var frequency = Number("SubWindFrequency", "Frequency", _document.SubWindFrequency, 0, 100000);
         var speed = Number("SubWindSpeed", "Speed", _document.SubWindSpeed, 0, 100000);
+        var gentle = new Button { Content = "Apply gentle armor wind", Name = "GentleArmorWind" };
+        Fields.Children.Add(gentle);
+        gentle.Click += (_, _) =>
+        {
+            foreach (var row in _rows)
+            {
+                var p = _document.Cloths[row.Index] with { WindDrag = Value(row.Drag), SubWindFactorMain = Value(row.Main),
+                    SubWindFactorAdd = Value(row.Add), WindEnabled = row.Enabled.IsChecked == true };
+                var sample = _reactions?.FindForExport(p.Name)?.NormalSample;
+                var tuned = ArmorWindTuning.Gentle(p, _source.GetSimulationRuntimeData(row.Index).TotalMass, Value(speed), sample);
+                row.Drag.Value = (decimal)tuned.WindDrag; row.Main.Value = (decimal)tuned.SubWindFactorMain;
+                row.Add.Value = (decimal)tuned.SubWindFactorAdd;
+            }
+        };
         Action("Cancel", () => Close(), true);
         Action("Export", () => TryApply(() =>
         {
@@ -101,22 +115,23 @@ internal sealed class BphysicsExportWindow : PhysicsSettingsWindow
         {
             var name = _document.Cloths[row.Index].Name;
             row.Sample.ItemsSource = null; row.UseFrequency.IsVisible = row.Sample.IsVisible = false;
-            if (!profiles.Cloths.TryGetValue(name, out var reaction)) { row.Reaction.Text = "No matching TotK reaction."; continue; }
+            if (profiles.FindForExport(name) is not {} reaction) { row.Reaction.Text = "No matching TotK reaction."; continue; }
             matched++;
-            if (_source.GetBoneRows(row.Index).Any(b => TotkClothReactionProfiles.NormalizeName(b.Name) == reaction.BaseBone)) row.Bone.SelectedItem = reaction.BaseBone;
+            if (reaction.Name != TotkClothReactionProfiles.NormalizeName(name)) notes.Add(name + ": matched wind by mesh alias; existing base bone kept.");
+            else if (_source.GetBoneRows(row.Index).Any(b => TotkClothReactionProfiles.NormalizeName(b.Name) == reaction.BaseBone)) row.Bone.SelectedItem = reaction.BaseBone;
             else notes.Add(name + ": base bone is absent from the loaded cloth; its current binding was kept.");
             var labels = new List<string> { "Base reaction" };
             labels.AddRange(reaction.Reactions.Select((_, i) => "Reaction " + (i + 1)));
             if (reaction.UseStrongWind == true) labels.Add("Strong wind");
             row.Sample.ItemsSource = labels; row.Sample.IsVisible = row.UseFrequency.IsVisible = true;
-            row.Sample.SelectedIndex = reaction.Reactions.Count > 0 ? Math.Min(2, reaction.Reactions.Count) : 0;
+            row.Sample.SelectedIndex = reaction.NormalSampleIndex;
             UpdateReaction(row);
         }
         _importStatus.Text = $"Matched {matched} of {_rows.Count} cloths." + (notes.Count > 0 ? "\n" + string.Join("\n", notes) : "");
     }
     private TotkReactionSample? SelectedSample(Row row)
     {
-        if (_reactions == null || !_reactions.Cloths.TryGetValue(_document.Cloths[row.Index].Name, out var p)) return null;
+        if (_reactions?.FindForExport(_document.Cloths[row.Index].Name) is not {} p) return null;
         var index = row.Sample.SelectedIndex;
         return index == 0 ? p.Base : index > 0 && index <= p.Reactions.Count ? p.Reactions[index - 1]
             : index == p.Reactions.Count + 1 && p.UseStrongWind == true ? p.Strong : null;
@@ -125,7 +140,7 @@ internal sealed class BphysicsExportWindow : PhysicsSettingsWindow
     {
         if (SelectedSample(row) is not { } sample) return;
         static string F(float? v) => v?.ToString("G6", CultureInfo.InvariantCulture) ?? "not authored";
-        var profile = _reactions!.Cloths[_document.Cloths[row.Index].Name];
+        var profile = _reactions!.FindForExport(_document.Cloths[row.Index].Name)!;
         row.Reaction.Text = $"{profile.Resource}\nFrequency: {F(sample.Frequency)}   Drag force: {F(sample.DragForce)}\nSwing factor: {F(sample.SwingFactor)}   Reaction speed: {F(sample.ReactionSpeed)}\nSub-wind: {sample.SubWind?.ToString() ?? "not authored"}";
         row.UseFrequency.IsEnabled = sample.Frequency is >= 0 and <= 100000;
     }

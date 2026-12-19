@@ -70,7 +70,5 @@ public sealed partial class HkclService
         return candidates.FirstOrDefault(bones.Contains) ?? bones.FirstOrDefault() ?? "Head";
     }
 
-    private static string StripRuntimePrefix(string value) => value.StartsWith("Link:", StringComparison.OrdinalIgnoreCase)
-        ? value[5..]
-        : value;
+    private static string StripRuntimePrefix(string value) => BotwSkeletonNames.Local(value);
 }

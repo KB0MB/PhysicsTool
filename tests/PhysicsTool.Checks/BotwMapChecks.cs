@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Buffers.Binary;
 using System.Numerics;
 using BymlLibrary;
 using HKCLTool;
@@ -18,6 +19,53 @@ internal static class BotwMapChecks
     private static void Require(bool condition, string message) { if (!condition) throw new Exception(message); }
     private static Byml Map(params (string Key, Byml Value)[] items) => new(items.ToDictionary(p => p.Key, p => p.Value));
     private static Byml Array(params Byml[] items) => new(items.ToList());
+    private const string Rstb = "System/Resource/ResourceSizeTable.product.srsizetable";
+    private static void SeedMapBudget(string root, string layer, string? prefix = null)
+    {
+        var rel = Path.ChangeExtension(layer, ".mubin").Replace('\\','/');
+        var keys = (prefix == null ? new[] { rel, "Aoc/0010/" + rel } : [prefix + rel]).Select(BotwAampWriter.Crc32).Order().ToArray();
+        var data = new byte[12 + 8 * keys.Length];
+        "RSTB"u8.CopyTo(data);
+        BinaryPrimitives.WriteUInt32BigEndian(data.AsSpan(4), (uint)keys.Length);
+        for (int i = 0; i < keys.Length; i++) BinaryPrimitives.WriteUInt32BigEndian(data.AsSpan(12 + i * 8), keys[i]);
+        var path = Path.Combine(root, Rstb);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, BotwYaz0.Encode(data));
+    }
+    private static void CheckShrineBudgets(string output)
+    {
+        foreach (var (section, layer, dlc) in new[] { ("Dungeon000","Static",false), ("Dungeon120","Dynamic",true), ("FinalTrial","Static",true), (BotwMapSources.Ruta,"Static",false), (BotwMapSources.Medoh,"Dynamic",false), (BotwMapSources.Rudania,"Static",false), (BotwMapSources.Naboris,"Dynamic",false) })
+        {
+            string dir = Path.Combine(output, "shrine-rstb-" + Guid.NewGuid()), dump = Path.Combine(dir,"dump"), mod = Path.Combine(dir,"mod");
+            Directory.CreateDirectory(Path.Combine(dump,"Map/MainField"));
+            Directory.CreateDirectory(mod);
+            File.WriteAllText(Path.Combine(mod,"rules.txt"), "");
+            string rel = BotwMapSources.PlacementPath(section,layer), vanillaPath = Path.Combine(dump,rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(vanillaPath)!);
+            var initial = BotwYaz0.Encode(Map(("Objs",Array())).ToBinary(Endianness.Big,2));
+            File.WriteAllBytes(vanillaPath, initial);
+            SeedMapBudget(dump, rel, dlc ? "Aoc/0010/" : "");
+            var retailTable = File.ReadAllBytes(Path.Combine(dump,Rstb));
+            string target = Path.Combine(mod,dlc ? "aoc/0010" : "content",rel), table = Path.Combine(mod,"content",Rstb);
+            uint Budget() => BinaryPrimitives.ReadUInt32BigEndian(BotwMapDocument.Decode(File.ReadAllBytes(table)).AsSpan(16));
+            uint Required() => (uint)((BotwMapDocument.Decode(File.ReadAllBytes(target)).Length + 31 & ~31) + 0x104);
+            var sources = new BotwMapSources([dump]);
+            var doc = new BotwMapDocument(section, [sources.Section(section,layer)!]);
+            doc.Add("LinkTagAnd",layer,Vector3.Zero);
+            doc.ExportCemuShrine(mod,dump);
+            uint first = Budget();
+            Require(first == Required(), section + " 3D budget mismatch");
+            var active = new BotwMapSources(BotwMapSources.ModRoots(mod).Append(dump)).Section(section,layer)!;
+            var yaml = "Objs: []\nRails: []\nTestString: " + new string('z',1024);
+            var larger = BotwSectionYaml.Save(dump,mod,section,layer,active,yaml);
+            Require(Path.GetFullPath(target) == larger.Path && Budget() == Required() && Budget() > first, section + " YAML budget mismatch");
+            var before = File.ReadAllBytes(table);
+            BotwSectionYaml.Save(dump,mod,section,layer,larger,"Objs: []");
+            Require(before.SequenceEqual(File.ReadAllBytes(table)), section + " lowered an existing allocation");
+            Require(initial.SequenceEqual(File.ReadAllBytes(vanillaPath)) && retailTable.SequenceEqual(File.ReadAllBytes(Path.Combine(dump,Rstb))), "Wrote into shrine dump");
+        }
+        Console.WriteLine("PASS: base shrine, DLC shrine, Vah Ruta, Vah Medoh, Vah Rudania, Vah Naboris and Final Trial RSTB for 3D and YAML saves.");
+    }
     private static void CheckLoosePack(string output)
     {
         string test = Path.Combine(output, "loose-pack-" + Guid.NewGuid());
@@ -35,6 +83,7 @@ internal static class BotwMapChecks
         var missing = BotwMapSources.InspectLoosePack(dump, mod);
         Require(!File.Exists(target), "Inspection wrote a pack");
         var placement = new BotwMapSource(name, "fixture", null, Map(("Objs",Array())).ToBinary(Endianness.Big,2));
+        SeedMapBudget(dump, name);
         new BotwMapDocument("B-2",[placement]).ExportCemuMainField(mod,dump);
         var empty = BotwMapSources.InspectLoosePack(dump, mod);
         Require(empty.Ready && new FileInfo(target).Length == 0, "Missing pack was not prepared");
@@ -79,6 +128,62 @@ internal static class BotwMapChecks
         } catch(InvalidOperationException) {}
     }
 
+    internal static void ReportPlacementSources(string dump, string section, string? mod)
+    {
+        var retail = new BotwMapSources(BotwMapSources.FindRoots(dump));
+        var sources = mod == null ? retail : new BotwMapSources(new BotwMapSources(BotwMapSources.ModRoots(mod)), retail);
+        foreach (string layer in new[] { "Static", "Dynamic" })
+        {
+            var src = sources.Section(section, layer);
+            if (src == null) { Console.WriteLine($"{section} {layer}: absent"); continue; }
+            var doc = new BotwMapDocument(section, [src]);
+            Console.WriteLine($"{section} {layer}: {doc.Actors.Count} actors from {src.Path}{(src.Entry == null ? "" : ":" + src.Entry)}");
+        }
+    }
+
+    private static void CheckFieldPlacementSources(string output)
+    {
+        string test = Path.Combine(output, "placement-sources-" + Guid.NewGuid());
+        string dump = Path.Combine(test, "dump"), mod = Path.Combine(test, "mod");
+        string s = BotwMapSources.PlacementPath("B-6", "Static"), d = BotwMapSources.PlacementPath("B-6", "Dynamic");
+        byte[] seed = Convert.FromHexString("534152430014FEFF0000005d0000005c0100000053464154000C0001000000650000000001000000000000000000000153464E54000800004d61702f4d61696e4669656c642f422d322f422d325f5374617469632e736d7562696e0051");
+        byte[] Layer(string label) => Map(("Objs", Array()), ("Label", new Byml(label))).ToBinary(Endianness.Big, 2);
+        void Put(string root, string path, byte[] data)
+        {
+            string file = Path.Combine(root, path);
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            File.WriteAllBytes(file, data);
+        }
+        var baseMap = Layer("base"); var dlcMap = Layer("DLC"); var changed = Layer("mod");
+        const string title = "Pack/TitleBG.pack", aoc = "Pack/AocMainField.pack";
+        Put(dump, title, BotwPlacementFlags.Repack(seed, new() { [s] = baseMap, [d] = baseMap }));
+        Put(dump, aoc, BotwPlacementFlags.Repack(seed, new() { [s] = dlcMap }));
+        Put(dump, s, baseMap);
+        Put(mod, aoc, []);
+        Put(mod, title, BotwPlacementFlags.Repack(seed, new() { [s] = BotwYaz0.Encode(baseMap), [d] = baseMap }));
+        BotwMapSources Effective() => BotwMapSources.WithOverlay([mod], [dump]);
+        bool Highlighted() => new BotwMapSources([mod]).PlacementsDiffer("B-6", new BotwMapSources([dump]));
+        var src = Effective().Section("B-6", "Static")!;
+        Require(src.Bytes.SequenceEqual(dlcMap) && !Highlighted(), "Unedited packed base map displaced DLC or marked B-6 as modified");
+        Require(Effective().Section("B-6", "Dynamic")!.Bytes.SequenceEqual(baseMap), "Missing DLC layer did not fall back to retail TitleBG");
+        Put(mod, d, changed);
+        Require(Effective().Section("B-6", "Dynamic")!.Bytes.SequenceEqual(changed) &&
+            Effective().Section("B-6", "Static")!.Bytes.SequenceEqual(dlcMap) && Highlighted(), "One overridden layer masked its DLC sibling");
+        var saved = BotwSectionYaml.Save(dump, mod, "B-6", "Static", src, "Objs: []\nLabel: edited");
+        Require(Effective().Section("B-6", "Static")!.Bytes.SequenceEqual(saved.Bytes), "YAML save did not create an effective override");
+        File.Delete(saved.Path);
+        Put(mod, title, BotwPlacementFlags.Repack(seed, new() { [s] = changed }));
+        Require(Effective().Section("B-6", "Static")!.Bytes.SequenceEqual(changed), "Genuine packed mod placement was ignored");
+        Put(mod, s, baseMap);
+        Require(Effective().Section("B-6", "Static")!.Bytes.SequenceEqual(baseMap), "Explicit loose override did not win");
+        string merged = Path.Combine(test, "combined");
+        Put(Path.Combine(merged, "content"), s, baseMap);
+        Put(Path.Combine(merged, "aoc", "0010"), aoc, BotwPlacementFlags.Repack(seed, new() { [s] = dlcMap }));
+        Require(new BotwMapSources(BotwMapSources.FindRoots(merged)).Section("B-6", "Static")!.Bytes.SequenceEqual(dlcMap),
+            "Combined Wii U dump skipped its sibling DLC folder");
+        Console.WriteLine("PASS: DLC, base fallback, empty/repacked mod archives, genuine packed and per-layer loose overrides, YAML save.");
+    }
+
     internal static void Run(string output)
     {
         byte[] west=[32,24,120,0], east=[32,24,179,0];
@@ -87,6 +192,8 @@ internal static class BotwMapChecks
         Require(left.AsSpan((128*258+256)*4,8).SequenceEqual(right.AsSpan(128*258*4,8)) &&
             BotwMapTerrain.MaterialUv(0)*257==.5f && BotwMapTerrain.MaterialUv(1)*257==256.5f,"Neighboring MATE edges do not filter the same pair");
         CheckLoosePack(output);
+        CheckFieldPlacementSources(output);
+        CheckShrineBudgets(output);
         BotwPickingChecks.Run();
         BotwMapNativeEditChecks.Run(output);
         Require(BotwMapAssets.TextureFiles("Zora", ["Zora.Tex.sbfres", "Zora.Tex1.sbfres", "Zora.Tex1.1.sbfres", "Zora.Tex1.2.sbfres", "Zora.Tex1.0.sbfres", "Zora.Tex1.bad.sbfres", "Other.Tex1.1.sbfres", "Zora.Tex1..sbfres"])
@@ -121,6 +228,18 @@ internal static class BotwMapChecks
             Require(visibility.Actors && visibility.Terrain && !visibility.Far && !visibility.Invisible && !visibility.Links && !visibility.MapModel, "Ice Spear visibility defaults changed");
             Require(visibility.ActorVisible(actor,true) && !visibility.ActorVisible(actor,false), "Actor visibility classification failed");
             Require(!visibility.ActorVisible(actor with { Name = "TestActor_Far" },true), "Far actors visible by default");
+            var pole = actor with { Name = "TwnObj_HyruleCastleAncientPole_A_01" };
+            var past = actor with { Name = BotwMapVisibility.PastPole, Index = 1,
+                Transform = actor.Transform with { Position = actor.Transform.Position + new Vector3(.0003f,0,0), Rotation = Vector3.UnitY } };
+            visibility.ResolveCastlePoles([pole,past], _ => true, null);
+            Require(visibility.ActorVisible(pole,true) && !visibility.ActorVisible(past,true), "Castle pillar variants overlap");
+            visibility.ResolveCastlePoles([pole,past], _ => true, past.Index);
+            Require(!visibility.ActorVisible(pole,true) && visibility.ActorVisible(past,true), "Cannot inspect the past pillar");
+            visibility.ResolveCastlePoles([pole,past], a => a != pole, null);
+            Require(visibility.ActorVisible(past,true), "Missing present model hid the only available pillar");
+            var movedPast = past with { Transform = past.Transform with { Position = past.Transform.Position + Vector3.UnitX } };
+            visibility.ResolveCastlePoles([pole,movedPast], _ => true, null);
+            Require(visibility.ActorVisible(pole,true) && visibility.ActorVisible(movedPast,true), "Moved pillar remained hidden");
             var markers = new VisualModelData { BoundsMinimum = new(float.MaxValue), BoundsMaximum = new(float.MinValue) };
             BotwMapMarker.Add(markers, actor);
             var marker = markers.Meshes.Single();
@@ -171,7 +290,12 @@ internal static class BotwMapChecks
             var inPlace = new BotwMapDocument("D-5", [source with { Path = modPath }]);
             inPlace.SetTransform(0, actor.Transform with { Position = new(4,5,6) });
             var protectedDump = Path.Combine(output, "protected-base");
+            SeedMapBudget(protectedDump, source.Relative);
             inPlace.ExportCemuMainField(mod, protectedDump);
+            var actualTable = BotwMapDocument.Decode(File.ReadAllBytes(Path.Combine(mod,"content",Rstb)));
+            uint allocation = (uint)((decoded.Length + 31 & ~31) + 0x104);
+            Require(new[]{16,24}.All(p => BinaryPrimitives.ReadUInt32BigEndian(actualTable.AsSpan(p)) >= allocation),
+                "Ordinary export failed to budget both base and DLC placement paths");
             Require(File.ReadAllBytes(modPath).SequenceEqual(saved) && !Directory.Exists(Path.Combine(mod, "Map")) &&
                 !inPlace.Dirty && BotwMapDocument.CemuMainFieldRoot(dlc) == dlc, "DLC placements not saved in place");
             bool protectedMod = false;
@@ -234,6 +358,28 @@ internal static class BotwMapChecks
         Console.WriteLine("PASS: shrine catalog, identifiers, overlays, indoor environment and lossless CDungeon export.");
         Console.WriteLine("PASS: BotW section coordinates, overlay precedence, both byte orders, lossless fields/links/rails, scalar transforms, undo/redo and export.");
     }
+    private static void CheckPuzzleKoroks(BotwMapAssets assets, VisualModelData model)
+    {
+        var puzzles = assets.Document.Actors.Where(a => a.Name is "Npc_HiddenKorokFly" or "Npc_HiddenKorokGround").ToArray();
+        Require(puzzles.Any(a => a.Name == "Npc_HiddenKorokFly") && puzzles.Any(a => a.Name == "Npc_HiddenKorokGround"),
+            "G-8 is missing a puzzle Korok variant");
+        var loops = model.MapSkins.ToLookup(l => model.Meshes[l.First].Name.Split(':')[0]);
+        foreach (var actor in puzzles)
+        {
+            int Param(string key) => int.TryParse(actor.Properties.FirstOrDefault(p => p.Path == "!Parameters/HiddenKorok" + key)?.Value, out var value) ? value : 0;
+            bool flying = actor.Name == "Npc_HiddenKorokFly";
+            var parts = loops[actor.Index.ToString()].ToArray();
+            var names = parts.SelectMany(loop => model.Meshes.Skip(loop.First).Take(loop.Parts.Length)).Select(m => m.Name).ToArray();
+            Require(names.Any(n => n.Contains("__Mt_Korogu_Body__")) && names.Any(n => n.Contains($"Face_M_{Param("MaskType"):D3}__Mt_Korogu_Face__")),
+                $"Missing animated body or wrong mask on {actor.Hash:x8}");
+            bool HasProp(string suffix) => names.Any(n => n.Contains($"__Mt_Korogu_Plant{suffix}__"));
+            Require(HasProp("") == flying && HasProp("_L") == (!flying && Param("LeftPlantType") > 0)
+                && HasProp("_R") == (Param("RightPlantType") > 0), $"Wrong hand props on {actor.Hash:x8}");
+            foreach (var loop in parts)
+                Require(!loop.Palette(0).SequenceEqual(loop.Palette(loop.FrameAt(.4))), $"Frozen Korok part: {model.Meshes[loop.First].Name}");
+        }
+        Console.WriteLine($"PASS: {puzzles.Length} puzzle Koroks with animated masks and hand props.");
+    }
     internal static BotwMapAssets Native(string root, string section, string output, string? update = null)
     {
         Directory.CreateDirectory(output); var timer = Stopwatch.StartNew();
@@ -242,6 +388,7 @@ internal static class BotwMapChecks
         var model = assets.BuildModel();
         File.WriteAllLines(Path.Combine(output,"map-warnings.txt"),assets.Warnings);
         Require(assets.Document.Sources.Count == 2, "Missing paired static/dynamic placements");
+        if (section == "G-8") CheckPuzzleKoroks(assets, model);
         if (section == "D-6" && assets.Document.Actors.FirstOrDefault(a=>a.Hash==0x815b6497 && a.Name=="DgnObj_DLC_Weapon_Sword_502") is {} obliterator)
         {
             var blade = model.Meshes.First(m=>m.Name.StartsWith(obliterator.Index+":",StringComparison.Ordinal) && m.Name.Contains("Mt_Sword_502_Blade")).Material.Botw!;
@@ -304,7 +451,7 @@ internal static class BotwMapChecks
                     Wait(() => view.AtlasReady.IsCompleted);
                     Require(view.GetVisualDescendants().OfType<BotwMapSelector>().Single().TileCount == 80, "World map tiles incomplete");
                     var tabs = view.GetVisualDescendants().OfType<TabControl>().Single();
-                    Require(tabs.Items.OfType<TabItem>().Select(t => t.Header?.ToString()).SequenceEqual(new[] { "Overworld", "Shrines" }), "Missing shrine browser tab");
+                    Require(tabs.Items.OfType<TabItem>().Select(t => t.Header?.ToString()).SequenceEqual(new[] { "Overworld", "Shrines and dungeons" }), "Missing shrine browser tab");
                     tabs.SelectedIndex = 1; Dispatcher.UIThread.RunJobs();
                     Require(view.GetVisualDescendants().OfType<Button>().Any(b => Equals(b.Content, "Open shrine")), "Shrine tab did not switch open action");
                     tabs.SelectedIndex = 0; Dispatcher.UIThread.RunJobs();
@@ -355,6 +502,7 @@ internal static class BotwMapChecks
     }
     internal static void Selector()
     {
+        CheckCameraMap();
         CheckYamlKeys();
         CheckEditFocus();
         var chooser = new Window { Width = 960, Height = 680 };
@@ -420,14 +568,171 @@ internal static class BotwMapChecks
             Require(map.Spawn==original,"Dragging the map changed spawn");
             Require(Vector2.Distance(map.WorldAt(local),before)>1,"Map drag did not pan");
             Require(!map.Select(new Vector2(4000,3000)) && map.Spawn==original,"Unavailable section replaced spawn");
+            var overview = new VisualModelTexture { Name="overview",Width=135,Height=135,Pixels=new byte[135*135*4] };
+            foreach (string s in new[]{"D-5","J-8"}) map.SetTile(s,3,BotwMapSelector.CreateTile(overview),true);
+            Require(map.NextDetail([])==null,"Overview requested larger tiles at fit zoom");
+            point=map.TranslatePoint(map.ScreenAt(target),window)!.Value;
+            Require(new[]{1d,2.22,.10/.045,6.22,.28/.045,22.22,1/.045}.Select(BotwMapSelector.DetailLevel)
+                .SequenceEqual(new[]{3,3,2,2,1,1,0}),"Unexpected pause-map zoom thresholds");
+            window.MouseWheel(point,new Avalonia.Vector(0,20)); Dispatcher.UIThread.RunJobs();
+            Require(map.NextDetail([])==("D-5",2),"Zoom did not prioritize the visible intermediate tile");
+            Require(map.NextDetail([("D-5",2)])==("D-5",1),"Missing intermediate tile blocked refinement");
+            Require(map.NextWarm([])==("D-5",2),"Missing background warm request");
+            var full = new VisualModelTexture { Name="detail",Width=1024,Height=1024,Pixels=new byte[1024*1024*4] };
+            map.SetTile("D-5",0,BotwMapSelector.CreateTile(full),false);
+            window.MouseWheel(point,new Avalonia.Vector(0,-20)); Dispatcher.UIThread.RunJobs();
+            Require(map.NextDetail([])==null && map.Spawn==original,"Zoom changed the drop point or kept requesting detail");
+            Require(map.TilePixels("D-5")==135,"Fit zoom kept drawing the full detail layer");
+            var middle = new VisualModelTexture {Name="middle",Width=300,Height=300,Pixels=new byte[300*300*4]};
+            map.CacheDetail("D-5",2,BotwMapSelector.CreateTile(middle));
+            Require(map.NextWarm([])==("J-8",2),"Repeated a completed warm request");
+            window.MouseWheel(point,new Avalonia.Vector(0,5)); Dispatcher.UIThread.RunJobs();
+            Require(map.NextDetail([])==null && map.TilePixels("D-5")==300,"Cached full detail appeared at intermediate zoom");
+            window.MouseWheel(point,new Avalonia.Vector(0,20)); Dispatcher.UIThread.RunJobs();
+            Require(map.NextDetail([])==null && map.TilePixels("D-5")==1024,"Repeat zoom requested a decode instead of reusing detail");
+            map.ClearTiles(keepOverview:true);
+            Require(map.TileCount==2 && map.TilePixels("D-5")==135,"Same-source refresh blanked the overview");
+            map.ClearTiles();
+            Require(map.TilePixels("D-5")==0 && map.NextWarm([])==null,"Atlas reset retained old tiles");
             Console.WriteLine("PASS: map pointer selection, drag/pan and unavailable section guard.");
         }
         finally{window.Close();Dispatcher.UIThread.RunJobs();}
+    }
+    private static void CheckCameraMap()
+    {
+        var map=new BotwMapSelector();
+        var view=new PhysicsViewport { FlyNavigation=true };
+        var mini=new BotwMapSelector.CameraMap(view,()=>map) { Margin=new Thickness(0) };
+        mini.Measure(new Size(156,156)); mini.Arrange(new Rect(0,0,156,156));
+        SkiaSharp.SKBitmap Frame()
+        {
+            using var frame=new Avalonia.Media.Imaging.RenderTargetBitmap(new PixelSize(156,156),new Avalonia.Vector(96,96));
+            frame.Render(mini); using var data=new MemoryStream(); frame.Save(data); data.Position=0;
+            return SkiaSharp.SKBitmap.Decode(data);
+        }
+        try
+        {
+            map.SetTile("E-5",3,BotwMapSelector.CreateTile(new(){Name="west",Width=1,Height=1,Pixels=[255,0,0,255]}),true);
+            map.SetTile("F-5",3,BotwMapSelector.CreateTile(new(){Name="east",Width=1,Height=1,Pixels=[0,0,255,255]}),true);
+            view.StartFlyAt(new(0,40,500));
+            using var border=Frame();
+            Require(border.GetPixel(45,78).Red>220 && border.GetPixel(110,78).Blue>220,"Minimap fails at E/F boundary");
+            view.StartFlyAt(new(500,900,500)); using var north=Frame();
+            Require(north.GetPixel(45,78).Blue>220 && north.GetPixel(78,73).Green>140,"Camera position or north arrow incorrect");
+            view.SetView(CameraView.Back,false); using var south=Frame();
+            Require(south.GetPixel(78,73).Green<100 && south.GetPixel(78,83).Green>140,"Minimap arrow did not turn with camera");
+            Require(!mini.IsHitTestVisible && !mini.Focusable,"Minimap intercepts viewport input");
+            Console.WriteLine("PASS: camera minimap crosses atlas boundaries and turns with heading.");
+        }
+        finally {map.ClearTiles();}
+    }
+    private static void CheckAtlasFirstFrame()
+    {
+        var map=new BotwMapSelector();
+        map.Measure(new Size(1000,800)); map.Arrange(new Rect(0,0,1000,800));
+        byte Sample()
+        {
+            using var frame=new Avalonia.Media.Imaging.RenderTargetBitmap(new PixelSize(1000,800),new Avalonia.Vector(96,96));
+            frame.Render(map);
+            using var bytes=new MemoryStream();
+            frame.Save(bytes); bytes.Position=0;
+            using var image=SkiaSharp.SKBitmap.Decode(bytes);
+            return image.GetPixel(50,50).Red;
+        }
+        Require(Sample()>=50,"Pending section was painted black before its texture arrived");
+        map.SetTile("A-1",3,BotwMapSelector.CreateTile(new()
+            {Name="test",Width=1,Height=1,Pixels=[255,255,255,255]}),true);
+        Require(Sample()>240,"Early overview tile received the unavailable-section wash");
+        map.SetSections([],clearMap:false);
+        Require(Sample()<110,"Known unavailable section lost its wash");
+        map.ClearTiles();
+        Console.WriteLine("PASS: pending map, first texture, and confirmed unavailable shading.");
+    }
+    internal static void Atlas(string dump, string cache)
+    {
+        CheckAtlasFirstFrame();
+        var sources = BotwMapAtlas.Sources(dump,[],BotwMapSources.FindRoots(dump));
+        foreach (string section in BotwMapSources.Sections)
+            Require(BotwMapAtlas.ReadTile(sources,section,3,cache) != null, "Missing overview: "+section);
+        int previous = 0;
+        for (int level=3;level>=0;level--)
+        {
+            var tile=BotwMapAtlas.ReadTile(sources,"E-7",level,cache);
+            Require(tile != null && tile.Width>previous && tile.Width==tile.Height &&
+                tile.Pixels.Length==tile.Width*tile.Height*4,"Invalid E-7 detail level "+level);
+            previous=tile!.Width;
+            Console.WriteLine($"E-7 level {level}: {previous} x {previous}");
+            if (level==0) CheckFullTileCache(sources,cache,tile);
+        }
+        var window = new Window { Width=1600, Height=1100 };
+        var view = new BotwMapView(window,graphics:false,initialRoot:dump);
+        window.Content=view; window.Show();
+        void Wait(Func<bool> done)
+        {
+            var timer=Stopwatch.StartNew();
+            while (!done() && timer.Elapsed.TotalSeconds<60) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(4); }
+            Require(done(),"Timed out waiting for streamed atlas");
+        }
+        try
+        {
+            var ready=view.PrepareAsync(); Wait(()=>ready.IsCompleted && view.AtlasReady.IsCompleted);
+            var map=view.GetVisualDescendants().OfType<BotwMapSelector>().Single();
+            int overview=map.TilePixels("E-7");
+            Require(map.TileCount==80 && overview>0,"Incomplete streamed overview");
+            var preload=view.GetVisualDescendants().OfType<CheckBox>().Single(c=>Equals(c.Content,"Preload full map"));
+            preload.IsChecked=true;
+            Wait(()=>map.FullTileCount==80);
+            Require(map.TilePixels("E-7")==overview,"Preload changed the displayed detail too early");
+            Console.WriteLine("PASS: all 80 highest-detail tiles resident at overview zoom.");
+            var center=BotwMapSources.Center("E-7");
+            var point=map.TranslatePoint(map.ScreenAt(new(center.X,center.Z)),window)!.Value;
+            window.MouseWheel(point,new Avalonia.Vector(0,20));
+            Wait(()=>map.TilePixels("E-7")==previous);
+            Require(map.TilePixels("A-1")==overview,"Offscreen tile was refined");
+            window.MouseWheel(point,new Avalonia.Vector(0,-20));
+            Wait(()=>map.TilePixels("E-7")==overview);
+            window.MouseWheel(point,new Avalonia.Vector(0,20));
+            Wait(()=>map.TilePixels("E-7")==previous);
+            preload.IsChecked=false;
+            Require(map.FullTileCount<80,"Disabling preload did not release pinned tiles");
+            Console.WriteLine("PASS: overview, visible full-resolution zoom, offscreen guard, and repeat zoom.");
+        }
+        finally { view.Unload(); window.Close(); Dispatcher.UIThread.RunJobs(); }
+    }
+    private static void CheckFullTileCache(BotwMapSources sources,string cache,VisualModelTexture expected)
+    {
+        var temp=Directory.CreateTempSubdirectory("botw-tile-check-");
+        try
+        {
+            const string name="MapTex_E-7.rgba.gz", relative="UI/MapTex/MainField/MapTex_E-7.sbmaptex";
+            string entry=Path.Combine(temp.FullName,name), overridePath=Path.Combine(temp.FullName,relative);
+            File.Copy(Path.Combine(cache,name),entry);
+            var stamp=new DateTime(2001,1,1,0,0,0,DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(entry,stamp);
+            void Check(BotwMapSources current)
+            {
+                var tile=BotwMapAtlas.ReadTile(current,"E-7",0,temp.FullName);
+                Require(tile!=null && tile.Pixels.AsSpan().SequenceEqual(expected.Pixels),"Full tile cache returned wrong pixels");
+            }
+            Check(new(sources.Roots));
+            Require(File.GetLastWriteTimeUtc(entry)==stamp,"Cache hit rewrote the tile");
+            Directory.CreateDirectory(Path.GetDirectoryName(overridePath)!);
+            // Trailing Yaz0 padding changes the resolved source hash, not the artwork.
+            File.WriteAllBytes(overridePath,[..sources.Read(relative)!.Bytes,0]);
+            var overlay=new BotwMapSources([temp.FullName,..sources.Roots]);
+            Check(overlay);
+            Require(File.GetLastWriteTimeUtc(entry)!=stamp,"Changed overlay did not invalidate the cached tile");
+            using(var file=File.OpenWrite(entry)) file.SetLength(file.Length/2);
+            Check(overlay);
+            Console.WriteLine("PASS: persisted full-resolution tile, changed source, and truncated cache recovery.");
+        }
+        finally { temp.Delete(recursive:true); }
     }
     private static void CheckEditFocus()
     {
         string dump=Path.Combine(Path.GetTempPath(),"map-focus-"+Guid.NewGuid());
         string path=Path.Combine(dump,"Map","MainField","E-7","E-7_Dynamic.smubin");
+        SeedMapBudget(dump,"Map/MainField/E-7/E-7_Dynamic.smubin");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var area=Map(("HashId",new(5u)),("UnitConfigName",new("Area")),("Translate",Array(new(-700f),new(100f),new(2200f))),
             ("Rotate",Array(new(.45f),new(.71f),new(.3f))));
@@ -547,7 +852,7 @@ internal static class BotwMapChecks
             Require(selector.Shrine==null && ButtonNamed("Open section").IsEnabled,"Hidden pin remained selected");
             var tabs=view.GetVisualDescendants().OfType<TabControl>().Single();
             tabs.SelectedIndex=1;Dispatcher.UIThread.RunJobs();
-            var search=view.GetVisualDescendants().OfType<TextBox>().Single(b=>b.Watermark=="Search shrines");
+            var search=view.GetVisualDescendants().OfType<TextBox>().Single(b=>b.Watermark=="Search shrines and dungeons");
             var shrineList=view.GetVisualDescendants().OfType<ListBox>().Single(l=>l.ItemsSource is BotwShrineMap.Entry[]);
             var named=new BotwShrineMap.Entry("Dungeon118","To Quomo Shrine");
             Require(named.Matches("quomo") && named.Matches("118") && named.ToString()=="To Quomo Shrine (Dungeon118)","Named shrine lookup failed");

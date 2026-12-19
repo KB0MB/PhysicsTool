@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 using HKCLTool;
 namespace PhysicsTool.Desktop.Rendering;
 // Ported from the original viewport, preserving UV-seam tangent grouping.
@@ -21,74 +22,109 @@ public static class ModelVertices
         }
         return true;
     }
+    private const int SourceStride = 8;
+    private const int StandardStride = 20;
+    private const int GameStride = 24;
+
     public static float[] Build(VisualModelMesh source)
     {
-        const int sourceStride = 8;
-        var totk = source.Material.Totk;
-        var botw = source.Material.Botw;
-        int targetStride = totk == null && botw == null ? 20 : 24;
-        var vertexCount = source.Vertices.Length / sourceStride;
-        var result = new float[checked(vertexCount * targetStride)];
-        var albedo = ResolveUvCoordinates(source, source.Material.AlbedoUvSet);
-        var spm = ResolveUvCoordinates(source, source.Material.SpmUvSet);
-        var normal = ResolveUvCoordinates(source, source.Material.NormalUvSet);
-        var ao = ResolveUvCoordinates(source, source.Material.AmbientOcclusionUvSet);
-        var auxiliary = ResolveUvCoordinates(source, source.Material.AuxiliaryUvSet);
-        var rawUvs = (totk?.UvSets ?? botw?.UvSets)?.Select(name => ResolveUvCoordinates(source, name)).ToArray();
-        if (totk != null && totk.Integers.GetValueOrDefault("totkNormalSource", -1) is >= 0 and <= 7 and var normalSlot)
+        float[] buffer = [];
+        Pack(source, ref buffer);
+        return buffer;
+    }
+
+    // A renderer can reuse one scratch array after each synchronous GPU upload.
+    // Return only the written slice, so a smaller mesh never uploads stale data.
+    internal static ReadOnlySpan<float> Pack(VisualModelMesh source, ref float[] buffer)
+    {
+        var material = source.Material;
+        var uvSets = material.Totk?.UvSets ?? material.Botw?.UvSets;
+        int stride = uvSets == null ? StandardStride : GameStride;
+        int count = source.Vertices.Length / SourceStride;
+        int length = checked(count * stride);
+        if (buffer.Length < length) buffer = new float[length];
+
+        if (material.Cave is { } cave)
         {
-            // Tangents must use the same transformed UVs as the normal texture.
-            var srt = totk.Vectors[$"totkTextureSrt{normalSlot}"];
-            var rotation = totk.Scalars[$"totkTextureRotation{normalSlot}"];
-            var transformed = new float[vertexCount * 2];
-            float c = MathF.Cos(rotation), s = MathF.Sin(rotation);
-            for (int v = 0; v < vertexCount; v++)
+            for (int i = 0; i < count; i++)
             {
-                var uv = ReadVisualModelUv(normal, source.Vertices, v) * new Vector2(srt.X, srt.Y);
-                transformed[v * 2] = c * uv.X + s * uv.Y + srt.Z;
-                transformed[v * 2 + 1] = -s * uv.X + c * uv.Y + srt.W;
+                var vertex = buffer.AsSpan(i * stride, stride);
+                source.Vertices.AsSpan(i * SourceStride, SourceStride).CopyTo(vertex);
+                cave.BlendAttributes.AsSpan(i * 9, 9).CopyTo(vertex[8..]);
+                vertex[17..].Clear();
             }
-            normal = transformed;
+            return buffer.AsSpan(0, length);
         }
 
-        for (var vertex = 0; vertex < vertexCount; vertex++)
+        var normalUvs = ResolveUvCoordinates(source, material.NormalUvSet);
+        bool authored = source.Tangents.Length == count && source.TangentUvSet == material.NormalUvSet;
+        if (material.Totk is { } totk && totk.Integers.GetValueOrDefault("totkNormalSource", -1) is >= 0 and <= 7 and var slot)
         {
-            var sourceOffset = vertex * sourceStride;
-            var targetOffset = vertex * targetStride;
-            Array.Copy(source.Vertices, sourceOffset, result, targetOffset, 6);
-            CopyUv(albedo, source.Vertices, vertex, result, targetOffset + 6);
-            CopyUv(spm, source.Vertices, vertex, result, targetOffset + 8);
-            CopyUv(normal, source.Vertices, vertex, result, targetOffset + 10);
-            CopyUv(ao, source.Vertices, vertex, result, targetOffset + 12);
-            CopyUv(auxiliary, source.Vertices, vertex, result, targetOffset + 14);
-            if (rawUvs != null)
+            var srt = totk.Vectors[$"totkTextureSrt{slot}"];
+            float rotation = totk.Scalars[$"totkTextureRotation{slot}"];
+            if (srt != new Vector4(1, 1, 0, 0) || rotation != 0)
             {
-                for (int uv = 0; uv < 4; uv++) CopyUv(rawUvs![uv], source.Vertices, vertex, result, targetOffset + 6 + uv * 2);
-                var colors = totk?.VertexColors ?? botw!.VertexColors;
-                var color = vertex < colors.Length ? colors[vertex] : Vector4.One;
-                result[targetOffset + 20] = color.X; result[targetOffset + 21] = color.Y;
-                result[targetOffset + 22] = color.Z; result[targetOffset + 23] = color.W;
+                normalUvs = TransformNormalUvs(source, normalUvs, srt, rotation, totk.Native);
+                authored = false;
             }
         }
 
-        bool authored = source.Tangents.Length == vertexCount && source.TangentUvSet == source.Material.NormalUvSet;
-        if (totk != null && totk.Integers.GetValueOrDefault("totkNormalSource", -1) is >= 0 and <= 7 and var slot)
-            authored &= totk.Vectors[$"totkTextureSrt{slot}"] == new Vector4(1, 1, 0, 0) && totk.Scalars[$"totkTextureRotation{slot}"] == 0;
-        if (authored)
+        // Game shaders read the four raw channels. Only the standard shader needs
+        // material-specific channels in those slots. Both keep the auxiliary UV.
+        var uv0 = ResolveUvCoordinates(source, uvSets?[0] ?? material.AlbedoUvSet);
+        var uv1 = ResolveUvCoordinates(source, uvSets?[1] ?? material.SpmUvSet);
+        var uv2 = uvSets == null ? normalUvs : ResolveUvCoordinates(source, uvSets[2]);
+        var uv3 = ResolveUvCoordinates(source, uvSets?[3] ?? material.AmbientOcclusionUvSet);
+        var auxiliary = ResolveUvCoordinates(source, material.AuxiliaryUvSet);
+        var colors = material.Totk?.VertexColors ?? material.Botw?.VertexColors;
+        var vertices = source.Vertices;
+        for (int i = 0; i < count; i++)
         {
-            for (int v = 0; v < vertexCount; v++)
+            int offset = i * stride;
+            vertices.AsSpan(i * SourceStride, 6).CopyTo(buffer.AsSpan(offset));
+            CopyUv(uv0, vertices, i, buffer, offset + 6);
+            CopyUv(uv1, vertices, i, buffer, offset + 8);
+            CopyUv(uv2, vertices, i, buffer, offset + 10);
+            CopyUv(uv3, vertices, i, buffer, offset + 12);
+            CopyUv(auxiliary, vertices, i, buffer, offset + 14);
+            if (colors != null)
             {
-                var t = source.Tangents[v]; WriteVisualModelTangent(result, v, targetStride, new(t.X, t.Y, t.Z), t.W);
+                var color = i < colors.Length ? colors[i] : Vector4.One;
+                color.CopyTo(buffer.AsSpan(offset + 20));
             }
+            if (authored) source.Tangents[i].CopyTo(buffer.AsSpan(offset + 16));
         }
-        else WriteVisualModelTangents(source, normal, result, targetStride);
 
-        return result;
+        if (!authored) WriteVisualModelTangents(source, normalUvs, buffer, stride);
+        return buffer.AsSpan(0, length);
+    }
+
+    private static float[] TransformNormalUvs(VisualModelMesh source, float[]? normal, Vector4 srt,
+        float rotation, bool native)
+    {
+        // Native materials rotate before scaling; preview materials scale first.
+        int vertexCount = source.Vertices.Length / SourceStride;
+        var transformed = new float[vertexCount * 2];
+        float c = MathF.Cos(rotation), s = MathF.Sin(rotation);
+        for (int v = 0; v < vertexCount; v++)
+        {
+            var raw = ReadVisualModelUv(normal, source.Vertices, v);
+            if (native)
+            {
+                transformed[v * 2] = srt.X*(c*raw.X+s*raw.Y)+srt.Z;
+                transformed[v * 2+1] = srt.Y*(-s*raw.X+c*raw.Y)+srt.W;
+                continue;
+            }
+            var uv = raw * new Vector2(srt.X, srt.Y);
+            transformed[v * 2] = c * uv.X + s * uv.Y + srt.Z;
+            transformed[v * 2 + 1] = -s * uv.X + c * uv.Y + srt.W;
+        }
+        return transformed;
     }
 
     private static void WriteVisualModelTangents(
         VisualModelMesh source,
-        IReadOnlyList<float>? normalUvs,
+        float[]? normalUvs,
         float[] target,
         int targetStride)
     {
@@ -96,7 +132,7 @@ public static class ModelVertices
         var vertexCount = source.Vertices.Length / sourceStride;
         var tangentGroups = new Dictionary<
             (Vector3 Position, Vector3 Normal, Vector2 Uv, int Orientation),
-            (Vector3 Tangent, Vector3 Bitangent)>();
+            (Vector3 Tangent, Vector3 Bitangent)>(vertexCount);
         var vertexOrientations = new int[vertexCount];
         for (var vertex = 0; vertex < vertexCount; vertex++)
         {
@@ -106,6 +142,7 @@ public static class ModelVertices
             WriteVisualModelTangent(target, vertex, targetStride, tangent, 1.0f);
         }
 
+        Span<int> triangleVertices = stackalloc int[3];
         for (var triangle = 0; triangle + 2 < source.Indices.Length; triangle += 3)
         {
             var first = checked((int)source.Indices[triangle]);
@@ -135,7 +172,9 @@ public static class ModelVertices
             triangleTangent = Vector3.Normalize(triangleTangent);
             triangleBitangent = Vector3.Normalize(triangleBitangent);
             var orientation = determinant < 0.0f ? -1 : 1;
-            var triangleVertices = new[] { first, second, third };
+            triangleVertices[0] = first;
+            triangleVertices[1] = second;
+            triangleVertices[2] = third;
             for (var corner = 0; corner < triangleVertices.Length; corner++)
             {
                 var vertex = triangleVertices[corner];
@@ -150,10 +189,9 @@ public static class ModelVertices
                 var nextEdge = ReadVisualModelVector(source.Vertices, next, 0) - position;
                 var cornerWeight = VisualModelCornerAngle(previousEdge, nextEdge);
                 var key = (position, normal, uv, orientation);
-                tangentGroups.TryGetValue(key, out var accumulated);
-                tangentGroups[key] = (
-                    accumulated.Tangent + triangleTangent * cornerWeight,
-                    accumulated.Bitangent + triangleBitangent * cornerWeight);
+                ref var accumulated = ref CollectionsMarshal.GetValueRefOrAddDefault(tangentGroups, key, out _);
+                accumulated.Tangent += triangleTangent * cornerWeight;
+                accumulated.Bitangent += triangleBitangent * cornerWeight;
                 vertexOrientations[vertex] = orientation;
             }
         }
@@ -203,7 +241,7 @@ public static class ModelVertices
     }
 
     private static Vector3 ReadVisualModelVector(
-        IReadOnlyList<float> vertices,
+        float[] vertices,
         int vertex,
         int componentOffset)
     {
@@ -212,11 +250,11 @@ public static class ModelVertices
     }
 
     private static Vector2 ReadVisualModelUv(
-        IReadOnlyList<float>? coordinates,
-        IReadOnlyList<float> fallbackVertices,
+        float[]? coordinates,
+        float[] fallbackVertices,
         int vertex)
     {
-        return coordinates != null && vertex * 2 + 1 < coordinates.Count
+        return coordinates != null && vertex * 2 + 1 < coordinates.Length
             ? new Vector2(coordinates[vertex * 2], coordinates[vertex * 2 + 1])
             : new Vector2(fallbackVertices[vertex * 8 + 6], fallbackVertices[vertex * 8 + 7]);
     }
@@ -237,18 +275,19 @@ public static class ModelVertices
 
     private static float[]? ResolveUvCoordinates(VisualModelMesh source, string name)
     {
-        return source.UvSets.FirstOrDefault(uv =>
-            uv.Name.Equals(name, StringComparison.OrdinalIgnoreCase))?.Coordinates;
+        foreach (var uv in source.UvSets)
+            if (uv.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) return uv.Coordinates;
+        return null;
     }
 
     private static void CopyUv(
-        IReadOnlyList<float>? coordinates,
-        IReadOnlyList<float> fallbackVertices,
+        float[]? coordinates,
+        float[] fallbackVertices,
         int vertex,
         float[] target,
         int targetOffset)
     {
-        if (coordinates != null && vertex * 2 + 1 < coordinates.Count)
+        if (coordinates != null && vertex * 2 + 1 < coordinates.Length)
         {
             target[targetOffset] = coordinates[vertex * 2];
             target[targetOffset + 1] = coordinates[vertex * 2 + 1];

@@ -23,16 +23,15 @@ internal sealed partial class ShrineSceneView
         if (!editing.PlacementOnly)
         {
             if (!editing.CanChangeEditMode)
-            { _status.Text = "Save and reopen this scene in Placement only mode before adding actors."; return; }
+            { _status.Text = "Export your changes and reopen this scene before adding actors."; return; }
             if (!await Dialogs.Confirm(_owner, "Add actor placement", "Switch to Placement only? New actors will be saved in the BANC. Baked collision will stay unchanged.")) return;
-            editing.SetPlacementOnly(true);
-            _changingEditMode = true; _placementOnly.IsChecked = true; _collisionNotice.IsVisible = true; _changingEditMode = false;
+
         }
         var folder = Path.Combine(editing.ResourceRoot, "Pack", "Actor");
-        var names = await Task.Run(() => Directory.EnumerateFiles(folder, "*.pack.zs")
+        var names = await Task.Run(() => new[]{folder,_assets?.Overlay is {} mod ? Path.Combine(mod.Root,"Pack","Actor") : null}.OfType<string>().Where(Directory.Exists).SelectMany(dir=>Directory.EnumerateFiles(dir,"*.pack.zs"))
             .Select(p => Path.GetFileName(p)[..^8])
             .Where(n => !n.StartsWith("GroundControlActor", StringComparison.Ordinal) && !n.StartsWith("FldObj_Tar_MergeParts_", StringComparison.Ordinal))
-            .Order(StringComparer.OrdinalIgnoreCase).ToArray());
+            .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray());
         var window = new Window { Title = "Add Actor", Width = 650, Height = 680, MinWidth = 440, MinHeight = 460,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, Icon = _owner.Icon };
         var panel = new DockPanel { Margin = new Thickness(18) };
@@ -74,13 +73,14 @@ internal sealed partial class ShrineSceneView
                 _view.FinishTransform(false);
                 var warnings = new List<string>();
                 VisualModelData model;
-                try { model = await Task.Run(() => ShrineSceneAssets.LoadModel(Path.Combine(folder, name + ".pack.zs"), editing.ResourceRoot, new(), warnings, CancellationToken.None)); }
+                try { model = await Task.Run(() => ShrineSceneAssets.LoadModel(_assets?.Overlay?.Resolve(Path.Combine(folder,name+".pack.zs")) ?? Path.Combine(folder,name+".pack.zs"), editing.ResourceRoot, new(), warnings, CancellationToken.None, _assets?.Overlay)); }
                 catch (Exception ex) when (ex is IOException or NotSupportedException or InvalidOperationException)
                 { model = new(); warnings.Add(ex.Message); }
+                if (!editing.PlacementOnly) editing.SetPlacementOnly(true);
                 int index = editing.AddActor(name, target.Path, new Vector3((float)numbers[0].Value!.Value, (float)numbers[1].Value!.Value, (float)numbers[2].Value!.Value), model);
-                _search.Text = ""; _groundOnly.IsChecked = false;
+                _search.Text = "";
                 RefreshEdit(); SetSelection([index]);
-                _status.Text = $"Added {name} to {target}. Collision unchanged." + (model.Meshes.Count == 0 ? " Model unavailable; enable Actor origins to see its placement." : "");
+                _status.Text = $"Added {name} to {target}. Collision unchanged." + (model.Meshes.Count == 0 ? " Shown as a marker cube." : "");
                 ToolTip.SetTip(_status, string.Join("\n", warnings));
                 loading = false; window.Close();
             }

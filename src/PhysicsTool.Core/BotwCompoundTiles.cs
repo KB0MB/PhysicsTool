@@ -239,6 +239,49 @@ internal static class BotwCompoundTiles
         t.M14=BitConverter.Int32BitsToSingle(s==Vector3.One?flags&~4:flags|4);p.Instance.m_transform=t;
         return p with {Box=p.Box.Transform(delta)};
     }
+    internal static bool ContainsOwner(byte[] tile, uint hash, bool includeEmpty) =>
+        Read<StaticCompoundInfo>(tile).m_ActorInfo?.Any(r => r.m_HashId == hash && (includeEmpty || r.m_ShapeInfoStart >= 0)) == true;
+
+    internal static void ReadOwnerMeshes(string tileName, byte[] bytes, uint hash, List<HKCLTool.BotwCollisionMesh> result)
+    {
+        var tile = new Tile(tileName, bytes);
+        if (tile.Info.m_ActorInfo?.Any(r => r.m_HashId == hash && r.m_ShapeInfoStart >= 0) != true) return;
+        tile.Open();
+        foreach (var (group, piece) in tile.Owners.Single(o => o.Row.m_HashId == hash).Pieces)
+            HKCLTool.BotwCollisionFileImporter.ExtractInstance(piece.Instance, group.Body.m_name, result);
+    }
+
+    internal static Output Insert(string section, int tile, byte[] bytes, BotwMapActor actor, byte[] cooked)
+    {
+        var dest = new Tile($"{section}-{tile}", bytes);
+        var source = new Tile("Compound", cooked);
+        dest.Open(); source.Open();
+        var srt = unchecked((int)long.Parse(actor.Properties.FirstOrDefault(x => x.Path == "SRTHash")?.Value ?? "0",
+            System.Globalization.CultureInfo.InvariantCulture));
+        var owner = dest.Owners.SingleOrDefault(o => o.Row.m_HashId == actor.Hash);
+        Check(owner == null || (owner.Pieces.Count == 0 && owner.Row.m_SRTHash == srt), "this placement already has a different collision record.");
+        if (owner == null)
+        {
+            owner = new Owner(new() { m_HashId = actor.Hash, m_SRTHash = srt });
+            dest.Owners.Add(owner);
+        }
+        var move = new BotwBakedCollision.Move(actor with { Transform = new(Vector3.Zero, Vector3.Zero, Vector3.One) }, actor);
+        foreach (var (from,piece) in source.Owners.SelectMany(o => o.Pieces))
+        {
+            var g = dest.Receive(from);
+            piece.Row.m_ActorInfoIndex = 0; // Save remaps this to the final owner index.
+            var placed = Transform(piece, move, actor.Matrix);
+            g.Shape.m_numBitsForChildShapeKey = Math.Max(g.Shape.m_numBitsForChildShapeKey, from.Shape.m_numBitsForChildShapeKey);
+            g.Pieces.Add(placed); g.Dirty = true; owner.Pieces.Add((g, placed));
+        }
+        Check(owner.Pieces.Count > 0, "cooked geometry is empty.");
+        var result = dest.Save();
+        var verify = new Tile(dest.Name, result);
+        verify.Open();
+        Check(verify.Owners.Single(o => o.Row.m_HashId == actor.Hash).Pieces.Count == owner.Pieces.Count, "generated shape ownership did not round-trip.");
+        return new(tile,result,dest.Info.m_ActorInfo.Count,dest.Info.m_ShapeInfo.Count);
+    }
+
     internal static List<Output> Edit(string[] sections,byte[]?[] files,IReadOnlyDictionary<(uint,int),BotwBakedCollision.Move> moves,
         IReadOnlyDictionary<uint,string> routes,IReadOnlyList<BotwBakedCollision.Move> clones,IReadOnlyDictionary<uint,BotwMapActor> removedActors,
         IReadOnlyDictionary<uint,DeletedOwner> snapshots,Action<uint,int> keepForUndo)

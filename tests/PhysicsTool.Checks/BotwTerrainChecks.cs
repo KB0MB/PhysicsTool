@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using HKCLTool;
 using PhysicsTool.Core;
+using PhysicsTool.Desktop.Rendering;
 
 internal static class BotwTerrainChecks
 {
@@ -9,6 +10,7 @@ internal static class BotwTerrainChecks
     internal static void Run(string output)
     {
         Directory.CreateDirectory(output);
+        CheckTerrainLod();
         var coarseTile=new BotwMapTerrain.Tile("parent",-4500,-3500,1000);
         var fineTile=new BotwMapTerrain.Tile("child",-4750,-3750,500);
         var cover=BotwMapTerrain.Select([coarseTile,fineTile],"A-1");
@@ -86,5 +88,49 @@ internal static class BotwTerrainChecks
         var found=BotwMapSources.FindRoots(roots);Require(found.Count==3 && found[0].Contains("dlc") && found[1].Contains("update") && found[2].Contains("base"),"Wii U parent precedence");
         Require(BotwMapSources.FindRoots(Path.Combine(roots,"Switch")).Single().EndsWith("romfs"),"Merged Switch discovery");
         Console.WriteLine("PASS: Ice Spear water coverage, shoreline clipping/depth, parent fallback, terrain edge normals/T-junctions, map coordinates and base/update/DLC discovery.");
+    }
+
+    private static void CheckTerrainLod()
+    {
+        var lod = new BotwTerrainLod();
+        foreach (int side in new[] { 65, 129, 256, 65 })
+        {
+            int last = side - 1;
+            var vertices = new float[side * side * 8];
+            int peak = 11 * side + 13;
+            vertices[peak * 8 + 1] = 12;
+            var indices = lod.Build(vertices, .08f);
+            Require(indices.Length < last * last * 3 && indices.Contains((uint)peak),
+                "Terrain LOD lost an isolated peak or failed to reduce flat ground");
+
+            var edges = new Dictionary<(int, int), int>();
+            void Count(int a, int b)
+            {
+                var key = (Math.Min(a, b), Math.Max(a, b));
+                edges[key] = edges.GetValueOrDefault(key) + 1;
+            }
+
+            int twiceArea = 0;
+            for (int i = 0; i < indices.Length; i += 3)
+            {
+                int a = (int)indices[i], b = (int)indices[i + 1], c = (int)indices[i + 2];
+                int area = (b / side - a / side) * (c % side - a % side)
+                    - (b % side - a % side) * (c / side - a / side);
+                Require(area > 0, "Terrain LOD produced a flipped or degenerate triangle");
+                twiceArea += area;
+                Count(a, b);
+                Count(b, c);
+                Count(c, a);
+            }
+            Require(twiceArea == 2 * last * last, "Terrain LOD does not cover the complete tile");
+            for (int i = 0; i < last; i++)
+            {
+                Count(i, i + 1);
+                Count(last * side + i, last * side + i + 1);
+                Count(i * side, (i + 1) * side);
+                Count(i * side + last, (i + 1) * side + last);
+            }
+            Require(edges.Values.All(count => count == 2), "Terrain LOD left an unmatched edge");
+        }
     }
 }

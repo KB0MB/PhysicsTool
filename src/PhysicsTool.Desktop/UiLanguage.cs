@@ -12,7 +12,7 @@ namespace PhysicsTool.Desktop;
 
 internal sealed record LanguageChoice(string Code, string Name) { public override string ToString() => Name; }
 internal sealed record DesktopPreferences(string Language = "en", bool DarkTheme = true, int ViewportFps = 60,
-    HkclPlatform ConversionPlatform = HkclPlatform.WiiU, bool MaximizeOnStartup = false, bool BotwMapPerformanceMode = false, bool HighlightModSections = false, bool HideShrines = false)
+    HkclPlatform ConversionPlatform = HkclPlatform.WiiU, bool MaximizeOnStartup = false, bool BotwMapPerformanceMode = false, bool HighlightModSections = false, bool HideShrines = false, bool? PreloadFullMap = null)
 {
     internal static string FilePath => AppDataPaths.SettingsFile("settings.json");
     internal static DesktopPreferences Load(string? path = null)
@@ -28,7 +28,8 @@ internal sealed record DesktopPreferences(string Language = "en", bool DarkTheme
                 root?["MaximizeOnStartup"]?.GetValue<bool>() ?? false,
                 root?["BotwMapPerformanceMode"]?.GetValue<bool>() ?? LegacyMapMode(file),
                 root?["HighlightModSections"]?.GetValue<bool>() ?? false,
-                root?["HideShrines"]?.GetValue<bool>() ?? false);
+                root?["HideShrines"]?.GetValue<bool>() ?? false,
+                root?["PreloadFullMap"]?.GetValue<bool>());
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { return new(); }
     }
@@ -48,6 +49,7 @@ internal sealed record DesktopPreferences(string Language = "en", bool DarkTheme
         root["MaximizeOnStartup"] = MaximizeOnStartup;
         root["HighlightModSections"] = HighlightModSections;
         root["HideShrines"] = HideShrines;
+        root["PreloadFullMap"] = PreloadFullMap;
         root["BotwMapPerformanceMode"] = BotwMapPerformanceMode;
         HKCLTool.AtomicFile.WriteAllBytes(file, JsonSerializer.SerializeToUtf8Bytes(root, new JsonSerializerOptions { WriteIndented = true }));
     }

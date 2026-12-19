@@ -8,13 +8,52 @@ public sealed record TotkReactionSample(float? Frequency, float? DragForce, floa
 
 public sealed record TotkClothReactionProfile(string Name, string BaseBone, string Resource,
     TotkReactionSample Base, IReadOnlyList<TotkReactionSample> Reactions, TotkReactionSample Strong,
-    bool? UseStrongWind);
+    bool? UseStrongWind)
+{
+    public int NormalSampleIndex => Reactions.Select((sample, i) => (sample, i))
+        .Where(x => x.sample.ReactionSpeed is >= 0)
+        .OrderBy(x => x.sample.ReactionSpeed).Select(x => x.i + 1).DefaultIfEmpty(Reactions.Count > 0 ? 1 : 0).First();
+    public TotkReactionSample NormalSample => NormalSampleIndex == 0 ? Base : Reactions[NormalSampleIndex - 1];
+}
+
+// An opt-in BotW tuning preset, not a unit conversion of TotK DragForce.
+// Never amplify the current response or change bindings, frequencies or enabled flags.
+public static class ArmorWindTuning
+{
+    public static BphysicsClothProfile Gentle(BphysicsClothProfile p, float mass, float pulseSpeed, TotkReactionSample? normal)
+    {
+        if (!float.IsFinite(mass) || mass < 0 || !float.IsFinite(pulseSpeed) || pulseSpeed < 0)
+            throw new InvalidDataException("Invalid cloth mass or shared wind speed.");
+        if (!p.WindEnabled) return p;
+        float rate = normal?.SwingFactor is {} swing ? 2 + 2 * Math.Clamp(swing, 0, 1) : 4;
+        float pulseLimit = normal?.SubWind == Vector3.Zero ? 0 : 6;
+        float Cap(float value) => pulseSpeed == 0 ? value : Math.Clamp(value, -pulseLimit / pulseSpeed, pulseLimit / pulseSpeed);
+        return p with { WindDrag = Math.Min(p.WindDrag, mass * rate), SubWindFactorMain = Cap(p.SubWindFactorMain),
+            SubWindFactorAdd = Cap(p.SubWindFactorAdd) };
+    }
+}
 
 /// <summary>Reads actor-side reactions, which are not stored in a standalone BPHCL.</summary>
 public sealed class TotkClothReactionProfiles
 {
     public IReadOnlyDictionary<string, TotkClothReactionProfile> Cloths { get; }
     public IReadOnlyList<string> Warnings { get; }
+    public TotkClothReactionProfile? FindForExport(string exportedName)
+    {
+        string name = NormalizeName(exportedName);
+        if (Cloths.TryGetValue(name, out var exact)) return exact;
+        // Variant ports sometimes retain the unsuffixed mesh name. Legacy HKCL
+        // names use Hair_1_Havok where TotK uses SimulationMesh_Hair_1_A_1152.
+        var candidates = Cloths.Values.Where(p =>
+        {
+            if (p.Name == name + "_A" || p.Name == name + "_B") return true;
+            if (!name.EndsWith("_Havok", StringComparison.Ordinal) || !p.Name.StartsWith("SimulationMesh_", StringComparison.Ordinal)) return false;
+            var legacy = System.Text.RegularExpressions.Regex.Replace(name[..^6], "_[0-9]{3,4}$", "");
+            var native = System.Text.RegularExpressions.Regex.Replace(p.Name[15..], "_[AB]_[0-9]{3,4}$", "");
+            return native == legacy;
+        }).Take(2).ToArray();
+        return candidates.Length == 1 ? candidates[0] : null;
+    }
     private TotkClothReactionProfiles(Dictionary<string, TotkClothReactionProfile> cloths, List<string> warnings)
     { Cloths = cloths; Warnings = warnings; }
 
@@ -103,7 +142,7 @@ public sealed class TotkClothReactionProfiles
     // Retain absent fields as absent: engine schema defaults are not necessarily zero.
     private static TotkReactionSample Sample(IDictionary<string, Byml> map, string suffix = "") => new(
         Number(map, "Frequency" + suffix), Number(map, "DragForce" + suffix), Number(map, "SwingFactor" + suffix),
-        Vector(map, "SubWind" + suffix), Number(map, "ReactionSpeed"));
+        Vector(map, "SubWind" + suffix), suffix.Length == 0 ? Number(map, "ReactionSpeed") : null);
     private static float? Number(IDictionary<string, Byml> map, string key)
     {
         if (!map.TryGetValue(key, out var node)) return null;

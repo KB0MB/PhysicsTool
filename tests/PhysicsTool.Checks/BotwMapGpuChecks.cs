@@ -70,15 +70,21 @@ internal sealed class BotwMapGpuChecks : Application
         window.Content = view; lifetime.MainWindow = window;
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(4) }; bool finished = false; int stage = -1, warmedVariants = 0; byte[]? first = null, skyFrame = null;
         bool lifecycle = Environment.GetEnvironmentVariable("PHYSICSTOOL_MAP_LIFECYCLE") == "1";
+        bool sheikah = Environment.GetEnvironmentVariable("PHYSICSTOOL_SHEIKAH_CHECK") == "1";
         var entryTime = Stopwatch.StartNew();
         long initialRam = Environment.WorkingSet;
         bool forestLite = Section == "F-2" && Environment.GetEnvironmentVariable("PHYSICSTOOL_LITE_CHECK") == "1";
         bool cliffLite = Section == "E-2" && Environment.GetEnvironmentVariable("PHYSICSTOOL_LITE_CHECK") == "1";
-        view.ModelSurface!.PerformanceMode = forestLite || cliffLite || lifecycle;
+        view.ModelSurface!.PerformanceMode = forestLite || cliffLite || lifecycle || sheikah && BotwMapSources.IsIndoor(Section);
         var hidden = new HashSet<int>(); byte[]? emissionFrame = null;
         bool blendChecks = Environment.GetEnvironmentVariable("PHYSICSTOOL_BLEND_CHECK") == "1";
+        bool poleChecks = Section == "E-4" && Environment.GetEnvironmentVariable("PHYSICSTOOL_POLE_CHECK") == "1";
         bool emissionChecks = Environment.GetEnvironmentVariable("PHYSICSTOOL_EMISSION_CHECK") == "1";
         bool shrineChecks = BotwMapSources.IsIndoor(Section);
+        bool ruta=Section==BotwMapSources.Ruta;
+        bool naboris=Section==BotwMapSources.Naboris;
+        bool rudania=Section==BotwMapSources.Rudania;
+        bool medoh=Section==BotwMapSources.Medoh;
         bool plateauChecks = Section == "D-6";
         Vector3 emissionCenter = default;
         timer.Tick += (_, _) => Finish("Map viewport timed out"); timer.Start();
@@ -91,9 +97,11 @@ internal sealed class BotwMapGpuChecks : Application
                 var pickerTime = entryTime.ElapsedMilliseconds;
                 var selector = view.GetVisualDescendants().OfType<BotwMapSelector>().Single();
                 if (!selector.Select(Vector2.Zero)) throw new Exception("Section picker unavailable while atlas loads");
+                int previous = selector.TileCount;
                 while (!view.AtlasReady.IsCompleted)
                 {
-                    if (selector.TileCount is not (0 or 80)) throw new Exception("Partially published world map");
+                    if (selector.TileCount < previous) throw new Exception("Overview lost tiles while streaming");
+                    previous = selector.TileCount;
                     await Task.Delay(1);
                 }
                 await view.AtlasReady;
@@ -112,7 +120,7 @@ internal sealed class BotwMapGpuChecks : Application
                     list.SelectedItem = list.Items.OfType<BotwShrineMap.Entry>().Single(e => e.Dungeon == Section);
                     using var frame = new RenderTargetBitmap(new PixelSize(1440,900)); frame.Render(window); frame.Save(Path.Combine(Output,"shrines.png"));
                 }
-                var open = view.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, shrineChecks ? "Open shrine" : "Open section"));
+                var open = view.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, naboris ? "Open Vah Naboris" : rudania ? "Open Vah Rudania" : medoh ? "Open Vah Medoh" : ruta ? "Open Vah Ruta" : shrineChecks ? "Open shrine" : "Open section"));
                 var cancel = view.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, "Cancel"));
                 if (!open.IsVisible || open.Parent != cancel.Parent) throw new Exception("Section actions must share the footer slot");
                 var openPosition = open.TranslatePoint(default, window);
@@ -125,8 +133,8 @@ internal sealed class BotwMapGpuChecks : Application
                 if (open.IsVisible || cancel.IsVisible) throw new Exception("Section actions remained visible over the editor");
                 if (view.Assets == null) throw new Exception("No map loaded");
                 if(!shrineChecks && (Math.Abs(view.Viewport.FlyPosition.X-spawn.X)>.01f || Math.Abs(view.Viewport.FlyPosition.Z-spawn.Y)>.01f))throw new Exception("Map spawn ignored");
-                if (shrineChecks && view.ModelSurface.ShowSky) throw new Exception("Outdoor sky rendered inside shrine");
-                if (shrineChecks)
+                if (shrineChecks && !BotwMapSources.IsBeast(Section) && view.ModelSurface.ShowSky) throw new Exception("Outdoor sky rendered inside shrine");
+                if (shrineChecks && !BotwMapSources.IsBeast(Section))
                 {
                     var light = view.ModelSurface.LightingEnvironment;
                     if (light?.RoomBounce is not {} bounce || bounce.LengthSquared() <= 0 ||
@@ -136,6 +144,341 @@ internal sealed class BotwMapGpuChecks : Application
                         if (!view.Assets.HasModel(monk)) throw new Exception("Shrine priest rendered as an editor marker: " + monk.Name);
                 }
                 Console.WriteLine($"UI section load: {watch.Elapsed.TotalSeconds:0.00}s");
+                if (sheikah)
+                {
+                    var surface=view.ModelSurface;
+                    if (surface.PerformanceMode)
+                    {
+                        if (surface.BotwParticles!=null || view.ParticleEffects.IsVisible || !view.ParticleLoad.IsCompletedSuccessfully)
+                            throw new Exception("Performance mode loaded BOTW particles");
+                        surface.PerformanceMode=false;
+                        view.UpdateParticles();
+                    }
+                    await view.ParticleLoad;
+                    await surface.WaitForMapUpdateAsync(default);
+                    Console.WriteLine(string.Join("; ",view.Assets.Warnings.Where(w=>w.Contains("PTCL"))));
+                    var modes=surface.BotwParticles?.SelectMany(i=>i.Layers).Select(l=>l.Mode).Distinct().ToArray() ?? [];
+                    Console.WriteLine("BOTW effects: "+string.Join(", ",modes));
+                    BotwPtcl.Kind[] expected = naboris ? [BotwPtcl.Kind.Generator,BotwPtcl.Kind.Ion,BotwPtcl.Kind.Beamos,BotwPtcl.Kind.Warp] :
+                        Section is "B-8" or "C-8" ? [BotwPtcl.Kind.SandWall,BotwPtcl.Kind.FootDust,BotwPtcl.Kind.WeakFoot,BotwPtcl.Kind.Arc,BotwPtcl.Kind.Electrode] :
+                        Section=="C-7" ? [BotwPtcl.Kind.Beam,BotwPtcl.Kind.Halo,BotwPtcl.Kind.EmitterGlow] :
+                        rudania ? [BotwPtcl.Kind.Flame,BotwPtcl.Kind.Lava,BotwPtcl.Kind.Spatter,BotwPtcl.Kind.Plume,BotwPtcl.Kind.Warp] :
+                        Section=="G-2" ? [BotwPtcl.Kind.AshFall,BotwPtcl.Kind.SpringSteam,BotwPtcl.Kind.Lava,BotwPtcl.Kind.Cinder,BotwPtcl.Kind.UpdraftAsh,BotwPtcl.Kind.Fume,BotwPtcl.Kind.PoolBurst,BotwPtcl.Kind.BasinGlow] :
+                        Section is "H-3" or "G-3" ? [BotwPtcl.Kind.SpringSteam,BotwPtcl.Kind.MoltenBurst,BotwPtcl.Kind.Heat] :
+                        Section=="H-2" ? [BotwPtcl.Kind.AshCloud,BotwPtcl.Kind.Plume,BotwPtcl.Kind.Smoke,BotwPtcl.Kind.Ejecta,BotwPtcl.Kind.SearchCone,BotwPtcl.Kind.Heat,BotwPtcl.Kind.TailFire] :
+                        medoh ? [BotwPtcl.Kind.Wind,BotwPtcl.Kind.Gust,BotwPtcl.Kind.Rotor,BotwPtcl.Kind.Warp] :
+                        Section=="B-3" ? [BotwPtcl.Kind.WindShell,BotwPtcl.Kind.CannonShield,BotwPtcl.Kind.CannonLens,BotwPtcl.Kind.Rotor] :
+                        ruta ? [BotwPtcl.Kind.Corruption,BotwPtcl.Kind.ConsoleRing,BotwPtcl.Kind.Warp,BotwPtcl.Kind.Cascade] :
+                        Section=="I-4" ? [BotwPtcl.Kind.Fountain,BotwPtcl.Kind.Spray,BotwPtcl.Kind.Alarm,BotwPtcl.Kind.FallSplash,BotwPtcl.Kind.FallFoam] :
+                        Section is "G-8" or "I-3" ? [BotwPtcl.Kind.FallCrest,BotwPtcl.Kind.FallMist,BotwPtcl.Kind.FallFoam,BotwPtcl.Kind.FallDrop] :
+                        Section=="B-7" ? [BotwPtcl.Kind.FallSplash,BotwPtcl.Kind.FallMist,BotwPtcl.Kind.FallFoam] :
+                        Section=="H-5" ? [BotwPtcl.Kind.Beam,BotwPtcl.Kind.Halo] : shrineChecks
+                        ? [BotwPtcl.Kind.Barrier, BotwPtcl.Kind.Traces, BotwPtcl.Kind.Shaft]
+                        : Section=="E-4"
+                            ? [BotwPtcl.Kind.Iris,BotwPtcl.Kind.Charge,BotwPtcl.Kind.Vortex,BotwPtcl.Kind.Haze,BotwPtcl.Kind.Ember]
+                            : [BotwPtcl.Kind.Standby];
+                    if (expected.Except(modes).Any()) throw new Exception("Missing BOTW emitters: "+string.Join(", ",expected.Except(modes)));
+                    warmedVariants=surface.CompiledMapVariants;
+                    var actors=view.Assets.Document.Actors;
+                    var allEffects=surface.BotwParticles!;
+                    async Task<byte[]> Snapshot(string name,float seconds,bool on,float poseTime=0)
+                    {
+                        view.ParticleEffects.IsChecked=on;
+                        // Isolate the requested effect from other particles in the same shot.
+                        if (on) surface.BotwParticles=allEffects.Where(fx=>fx.Layers.Any(l=>name.Split('-')[0] switch
+                        {
+                            "strike" or "impact"=>l.Mode==BotwPtcl.Kind.Strike,
+                            "storm"=>l.Mode==BotwPtcl.Kind.SandWall,
+                            "feet"=>l.Mode==BotwPtcl.Kind.WeakFoot,
+                            "beamos"=>l.Mode==BotwPtcl.Kind.Beamos,
+                            "generator" or "orb"=>l.Mode==BotwPtcl.Kind.Generator,
+                            "springs"=>l.Mode==BotwPtcl.Kind.SpringSteam,
+                            "molten"=>l.Mode==BotwPtcl.Kind.MoltenBurst,
+                            "waterfall"=>l.Mode==BotwPtcl.Kind.FallSplash,
+                            "wind" or "duct"=>l.Mode==BotwPtcl.Kind.Wind,
+                            "rotor"=>l.Mode==BotwPtcl.Kind.Rotor,
+                            "cannon"=>l.Mode==BotwPtcl.Kind.CannonShield,
+                            "shield"=>l.Mode==BotwPtcl.Kind.WindShell,
+                            "beam"=>l.Mode==BotwPtcl.Kind.Beam,
+                            "sentry"=>l.Mode==BotwPtcl.Kind.SearchCone,
+                            "jets"=>l.Mode==BotwPtcl.Kind.Flame,
+                            "crater"=>l.Mode==BotwPtcl.Kind.Lava || l.Mode==BotwPtcl.Kind.Spatter,
+                            "haze"=>l.Mode==BotwPtcl.Kind.Heat,
+                            "weakpoint"=>l.Mode==BotwPtcl.Kind.Alarm,
+                            "guardian"=>l.Mode==BotwPtcl.Kind.Iris,
+                            "malice"=>l.Mode==BotwPtcl.Kind.Haze || l.Mode==BotwPtcl.Kind.Blight,
+                            "castle"=>l.Mode==BotwPtcl.Kind.Vortex,
+                            "tower"=>l.Mode==BotwPtcl.Kind.Standby,
+                            _=>true
+                        })).ToArray();
+                        surface.FieldTimeOverride=poseTime;
+                        surface.BotwParticleTimeOverride=seconds;
+                        var done=new TaskCompletionSource<(byte[],int,int)>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        void Frame(byte[] p,int w,int h)=>done.TrySetResult((p,w,h));
+                        surface.FrameCaptured+=Frame;
+                        try
+                        {
+                            Request();var (pixels,w,h)=await done.Task.WaitAsync(TimeSpan.FromSeconds(25));
+                            using var bitmap=new SKBitmap(w,h,SKColorType.Rgba8888,SKAlphaType.Unpremul);
+                            for(int y=0;y<h;y++)Marshal.Copy(pixels,y*w*4,bitmap.GetPixels()+(h-1-y)*bitmap.RowBytes,w*4);
+                            using var image=SKImage.FromBitmap(bitmap);using var png=image.Encode(SKEncodedImageFormat.Png,100);
+                            File.WriteAllBytes(Path.Combine(Output,name+".png"),png.ToArray());
+                            return pixels.ToArray();
+                        }
+                        finally { surface.FrameCaptured-=Frame; }
+                    }
+                    int Changed(byte[] a,byte[] b)
+                    {
+                        int n=0;
+                        for(int i=0;i<a.Length;i+=4)
+                            if (Math.Abs(a[i]-b[i])+Math.Abs(a[i+1]-b[i+1])+Math.Abs(a[i+2]-b[i+2])>10) n++;
+                        return n;
+                    }
+                    async Task Check(string name,string actor,Vector3 local,float pitch,float yaw=0)
+                    {
+                        var matrix=actors.First(a=>a.Name==actor).Matrix;
+                        view.Viewport.StartFlyAt(Vector3.Transform(local,matrix));
+                        view.Viewport.Orbit(yaw-MathF.Atan2(matrix.M31,matrix.M33),pitch);
+                        var before=await Snapshot(name+"-off",0,false);
+                        if (name=="rotor")
+                        {
+                            var blades=await Snapshot("blades",0,false,.17f);
+                            if (Changed(before,blades)<500) throw new Exception("Medoh turbine pose is static");
+                        }
+                        var after=await Snapshot(name,0,true);
+                        float sampleTime=.95f;
+                        if (name=="guardian")
+                        {
+                            var lens=allEffects.First(f=>f.Layers.Any(l=>l.Mode==BotwPtcl.Kind.Iris) &&
+                                Vector3.Distance(f.World.Translation,matrix.Translation)<8);
+                            sampleTime=(.86f-lens.Phase+1f)/.19f;
+                        }
+                        var next=await Snapshot(name=="guardian" ? "guardian-charge" : name+"-moving",sampleTime,true);
+                        if (surface.CompiledMapVariants!=warmedVariants) throw new Exception("New map variant during PTCL preview");
+                        Console.WriteLine($"{name}: {Changed(before,after)} effect pixels, {Changed(after,next)} moving");
+                        if (Changed(before,after)<100 || Changed(after,next)<50) throw new Exception($"{name}: missing or static PTCL");
+                    }
+                    if (naboris)
+                    {
+                        Console.WriteLine("Naboris notices: "+string.Join("; ",view.Assets.Warnings.Take(8)));
+                        await Check("orb","DgnObj_ElectricBallGenerator_A_01",new(1.45f,1.5f,1.5f),.34f,-.76f);
+                        await Check("generator","DgnObj_IbutsuElectricBody_A_01",new(3,88,7),.04f,-.4f);
+                        await Check("beamos","DgnObj_IbutsuElectricBody_A_01",new(0,105,85),0);
+                    }
+                    else if (Section is "B-8" or "C-8")
+                    {
+                        bool attack=Section=="C-8";
+                        var walker=actors.First(a=>a.Name=="RemainsElectric");
+                        foreach (var foot in view.Assets.ElectricFeet)
+                        {
+                            var p=Vector3.Transform(foot,view.Assets.PreviewMatrix(walker));
+                            if (view.Assets.TerrainHeight(p) is not {} y || p.Y-y is >.1f or <-2f)
+                                throw new Exception("Naboris preview not grounded");
+                            if (!allEffects.Any(f=>f.Layers.Any(l=>l.Mode==BotwPtcl.Kind.WeakFoot) &&
+                                Vector3.DistanceSquared(f.World.Translation,p)<.01f))
+                                throw new Exception("Naboris foot effects detached");
+                        }
+                        if (modes.Contains(BotwPtcl.Kind.Impact)!=attack || modes.Contains(BotwPtcl.Kind.HotSand)!=attack ||
+                            modes.Contains(BotwPtcl.Kind.Beam) || modes.Contains(BotwPtcl.Kind.Strike)!=attack ||
+                            modes.Contains(BotwPtcl.Kind.LockOn)!=attack || allEffects.Count(i=>i.Layers.Any(l=>l.Mode==BotwPtcl.Kind.WeakFoot))!=4)
+                            throw new Exception("Unexpected Naboris encounter state");
+                        await Check("approach","RemainsElectric",new(266,93,222),.06f,-.79f);
+                        await Check("storm",attack ? "SandStorm_Distance_Battle" : "SandStorm_Distance_Ibutsu",new(0,191,766),.16f);
+                        await Check("feet","RemainsElectric",new(64,14,65),.12f,-.78f);
+                        if (attack)
+                        {
+                            await Check("strike","RemainsElectric",new(104,104,268),.12f,-.17f);
+                            await Check("impact","RemainsElectric",new(143,15,92),.25f,-.74f);
+                        }
+                    }
+                    else if (Section=="C-7")
+                    {
+                        if (modes.Contains(BotwPtcl.Kind.Strike)) throw new Exception("Naboris still attacking after defeat");
+                        await Check("beam","SitRemainsElec",new(-251,136,253),.17f,1.07f);
+                    }
+                    else if (rudania)
+                    {
+                        Console.WriteLine("Rudania notices: "+string.Join("; ",view.Assets.Warnings.Take(12)));
+                        await Check("crater","DgnObj_IbutsuFireBody_A_01",new(89,41,139),.33f,-.46f);
+                        await Check("jets","DgnObj_FirePillar",new(-.6f,2.1f,7),.03f);
+                        await Check("basin","DgnObj_IbutsuFireBody_A_01",new(-52,68,-145),.4f,2.81f);
+                    }
+                    else if (Section is "G-2" or "H-3" or "G-3")
+                    {
+                        await Check("springs","Steam_Hotspring_01",new(0,9,25),.27f);
+                        await Check("molten","FldObj_DeathMtLavaFall_B_03",new(0,14,48),.23f);
+                    }
+                    else if (Section=="H-2")
+                    {
+                        if (allEffects.Count(f=>f.Layers.Any(l=>l.Mode==BotwPtcl.Kind.SearchCone))!=10 || modes.Contains(BotwPtcl.Kind.Beam))
+                            throw new Exception("Check sentry or beam visibility");
+                        if (view.Assets.LocalModel("RemainsFire") is not {} fire ||
+                            ((fire.BoundsMinimum+fire.BoundsMaximum)*.5f).Length()>125)
+                            throw new Exception("Rudania pose contains world-space root motion");
+                        await Check("summit","VolcanoPloom",new(221,168,685),.15f,-.31f);
+                        await Check("battle","VolcanoPloom",new(90,-156,415),.3f,-.36f);
+                        await Check("sentry","RemainsFire_Drone_A_01",new(0,-6,33),.17f);
+                        await Check("falls","FldObj_DeathMtLavaFall_A_03",new(0,4,104),.1f);
+                        await Check("haze","LavaHaze_01",new(0,14,53),.19f);
+                        foreach (var state in new[]{ BotwMapVisibility.FireStage.Patrol, BotwMapVisibility.FireStage.Crater, BotwMapVisibility.FireStage.Defeated })
+                        {
+                            view.RudaniaStage.SelectedItem=state;
+                            allEffects=surface.BotwParticles!;
+                            var active=allEffects.SelectMany(i=>i.Layers).Select(l=>l.Mode).ToHashSet();
+                            if(state==BotwMapVisibility.FireStage.Patrol) await Check("patrol","VolcanoPloom",new(-71,5,387),.4f,.25f);
+                            if(state==BotwMapVisibility.FireStage.Crater) await Check("opening","VolcanoPloom",new(0,198,50),1.38f);
+                            bool clear=state==BotwMapVisibility.FireStage.Defeated;
+                            bool erupting=state==BotwMapVisibility.FireStage.Patrol;
+                            if (active.Contains(BotwPtcl.Kind.SearchCone) || active.Contains(BotwPtcl.Kind.Beam)!=clear ||
+                                active.Contains(BotwPtcl.Kind.Ejecta)!=erupting || active.Contains(BotwPtcl.Kind.Plume)!=erupting ||
+                                active.Contains(BotwPtcl.Kind.TailFire)==clear ||
+                                actors.Count(a=>a.Name is ("RemainsFire" or "SitRemainsFire") && view.Visibility.ActorVisible(a,true))!=1)
+                                throw new Exception("Rudania stage mismatch: "+state);
+                        }
+                        await Check("beam","SitRemainsFire",new(-208,91,162),.25f,1.08f);
+                    }
+                    else if (medoh)
+                    {
+                        if (view.Viewport.Model!.MapSkins.Count < 15) throw new Exception("Missing Medoh propeller or fan animation");
+                        Console.WriteLine("Medoh notices: "+string.Join("; ",view.Assets.Warnings.Take(10)));
+                        await Check("wind","DgnObj_IbutsuWindBody_A_01",new(123,22,39),.07f);
+                        await Check("rotor","DgnObj_IbutsuWindPropeller_A_02",new(-21,-19,32),-.30f,.58f);
+                        await Check("duct","DgnObj_IbutsuWindBody_A_01",new(54,1,38),.12f);
+                    }
+                    else if (Section=="B-3")
+                    {
+                        if (!view.MedohDefeated.IsVisible || modes.Contains(BotwPtcl.Kind.Beam)) throw new Exception("Medoh preview state mismatch");
+                        await Check("shield","RemainsWind",new(97,138,339),.38f,-.28f);
+                        await Check("cannon","RemainsWind",new(218,16,52),.29f,-.95f);
+                        await Check("flight","RemainsWind",new(128,-108,279),-.31f,-.43f);
+                        view.MedohDefeated.IsChecked=true;
+                        allEffects=surface.BotwParticles!;
+                        var defeated=allEffects.SelectMany(i=>i.Layers).Select(l=>l.Mode).ToHashSet();
+                        if (!defeated.Contains(BotwPtcl.Kind.Beam) || defeated.Overlaps([BotwPtcl.Kind.CannonShield,BotwPtcl.Kind.WindShell,BotwPtcl.Kind.Rotor]))
+                            throw new Exception("Defeated Medoh must only show perched effects");
+                        var visible=view.Viewport.Model!.Meshes.Where((m,i)=>!view.Viewport.HiddenMeshes.Contains(i)).ToArray();
+                        if (visible.Any(m=>m.Name.Contains(":RemainsWind") || m.Name.Contains(":DgnObj_Battery_A_02/")) || !visible.Any(m=>m.Name.Contains(":SitRemainsWind/")))
+                            throw new Exception("Medoh mesh state differs from its particle state");
+                        await Check("beam","SitRemainsWind",new(310,122,202),.22f,-1.1f);
+                        view.MedohDefeated.IsChecked=false;
+                        if (surface.BotwParticles!.Any(i=>i.Layers.Any(l=>l.Mode==BotwPtcl.Kind.Beam)))
+                            throw new Exception("Medoh beam persisted after switching back");
+                    }
+                    else if (ruta)
+                    {
+                        Console.WriteLine("Ruta notices: "+string.Join("; ",view.Assets.Warnings.Take(10)));
+                        await Check("control","RemainsClearTerminal",new(0,5,13),.17f);
+                        await Check("trunk","Test_NoseWaterPump",new(0,-6,53),.02f);
+                        await Check("pad","DgnObj_WarpPoint_Remains",new(0,4,8),.39f);
+                        await Check("water","DgnObj_WaterFallDungeon_A_01",new(0,-5,14),.21f);
+                        await Check("console","FldObj_Terminal_A_01",new(0,2,4),.16f);
+                    }
+                    else if (Section=="I-4")
+                    {
+                        await Check("waterfall","FldObj_WaterFallBottom_A_02",new(0,4,15),.19f);
+                        await Check("reservoir","RemainsWater",new(-264,181,121),.22f,MathF.Atan2(264,97));
+                        await Check("fountain","RemainsWater",new(114,200,245),.23f,-MathF.Atan2(114,164));
+                        await Check("weakpoint","RemainsWater_WeakPoint",new(0,14,38),.16f);
+                    }
+                    else if (Section is "G-8" or "I-3")
+                        await Check("waterfall","FldObj_WaterFallBottom_A_01",new(0,10,46),.17f);
+                    else if (Section=="B-7")
+                        await Check("waterfall","WaterfallGerudoSquare",new(4,4,7),.27f);
+                    else if (Section=="H-5")
+                        await Check("perched","SitRemainsWater",new(-72,98,264),.18f);
+                    else if (shrineChecks)
+                    {
+                        await Check("lift","DgnObj_Hrl_Warpin_2x2_01",new(1.7f,3,6),.21f);
+                        await Check("altar","DgnObj_GoalShield_A",new(0,4.7f,10),.065f);
+                        await Check("altar-side","DgnObj_GoalShield_A",new(1.4f,3.4f,6),-.03f);
+                    }
+                    else if (Section=="E-4")
+                    {
+                        await Check("guardian","Enemy_Guardian_A",new(0,5,10),.13f);
+                        await Check("malice","EfLocater_GrudgeSolid_LL",new(0,4,13),.23f);
+                        await Check("castle","Grudge_HyruleCastle",new(0,278,640),.14f);
+                    }
+                    else
+                    {
+                        await Check("tower","FldObj_MapTower_A_01",new(0,62,105),.14f);
+                        var matrix=actors.First(a=>a.Name=="DgnObj_DungeonEntrance_A_01").Matrix;
+                        view.Viewport.StartFlyAt(Vector3.Transform(new Vector3(0,4,17),matrix));
+                        view.Viewport.Orbit(-MathF.Atan2(matrix.M31,matrix.M33),.2f);
+                        await Snapshot("exterior",0,true);
+                    }
+                    if (naboris || Section is "B-8" or "C-8" or "C-7")
+                    {
+                        surface.PerformanceMode=true;
+                        view.UpdateParticles();
+                        if (surface.BotwParticles!=null || view.ParticleEffects.IsVisible)
+                            throw new Exception("Performance mode retained Naboris effects");
+                    }
+                    Result=0;Finish(null);return;
+                }
+                if (uint.TryParse(Environment.GetEnvironmentVariable("PHYSICSTOOL_COLLISION_ACTOR"), out uint collisionHash))
+                {
+                    var list = view.GetVisualDescendants().OfType<ListBox>().Single(l => l.Items.OfType<BotwMapActor>().Any());
+                    var toggle = view.GetVisualDescendants().OfType<CheckBox>().Single(c => Equals(c.Content,"Show collision"));
+                    var lines = view.GetVisualDescendants().OfType<BotwMapOverlay>().Single();
+                    list.SelectedItem = list.Items.OfType<BotwMapActor>().Single(a=>a.Hash==collisionHash);
+                    view.Viewport.FrameSelected();
+                    toggle.IsChecked = true;
+                    for (int i=0; lines.Collision.Length==0 && i<150; i++) await Task.Delay(100);
+                    var own=lines.Collision.Where(w=>w.ActorOwned).ToArray();
+                    if (own.Length!=7 || own.Any(w=>w.Edges.Length==0)) throw new Exception("Missing authored chest hulls.");
+                    var actor=(BotwMapActor)list.SelectedItem!;
+                    if (!Matrix4x4.Invert(actor.Matrix,out var inv)) throw new Exception("Invalid placement.");
+                    var local=own.SelectMany(w=>w.Vertices).Select(v=>Vector3.Transform(v,inv)).ToArray();
+                    var lo=local.Aggregate(Vector3.Min); var hi=local.Aggregate(Vector3.Max);
+                    if (Math.Abs(lo.Y)>.05f || Math.Abs(hi.Y-3.586f)>.05f || Math.Abs(lo.X+.744f)>.05f || Math.Abs(hi.Z-.840f)>.05f)
+                        throw new Exception($"Incorrect authored hull placement: {lo} .. {hi}");
+                    int GreenPixels()
+                    {
+                        var size = new PixelSize((int)lines.Bounds.Width,(int)lines.Bounds.Height);
+                        using var image = new RenderTargetBitmap(size);
+                        image.Render(lines);
+                        using var data = new MemoryStream();
+                        image.Save(data); data.Position = 0;
+                        using var bitmap = SKBitmap.Decode(data);
+                        return bitmap.Pixels.Count(p=>p.Alpha>100 && p.Red<85 && p.Green>155 && p.Blue<85);
+                    }
+                    int on = GreenPixels();
+                    toggle.IsChecked = false;
+                    if (on<100 || GreenPixels()!=0) throw new Exception($"Unexpected collision wire coverage ({on}).");
+                    var options=view.GetVisualDescendants().OfType<Button>().Single(b=>b.Name=="MapCollisionTools");
+                    var generate=view.GetVisualDescendants().OfType<Button>().Single(b=>Equals(b.Content,"Generate collision"));
+                    if (!generate.IsEffectivelyVisible || !generate.IsEnabled || generate.Parent!=options.Parent ||
+                        generate.TranslatePoint(default,view)!.Value.X <= toggle.TranslatePoint(default,view)!.Value.X ||
+                        !options.IsEffectivelyVisible || !Equals(options.Content,"Collision Options") ||
+                        options.TranslatePoint(default,view)!.Value.X <= generate.TranslatePoint(default,view)!.Value.X)
+                        throw new Exception("Missing collision controls at right of editor toolbar.");
+                    list.SelectedItem=null;
+                    if (generate.IsEnabled) throw new Exception("Collision generation enabled without a selected actor.");
+                    list.SelectedItem=actor;
+                    var showing=CollisionView.OpenMapWindow(window,view,true);
+                    var dialog=lifetime.Windows.Single(w=>w.Title=="Collision tools");
+                    var tools=(CollisionView)dialog.Content!;
+                    for (int i=0;i<200 && (tools.Busy || tools.Viewport.Model==null);i++) await Task.Delay(50);
+                    if (tools.Viewport.Model==null || tools.Busy) throw new Exception("Selected actor did not open in collision tools.");
+                    await Task.Delay(250);
+                    dialog.UpdateLayout();
+                    var monitor=window.Screens.ScreenFromWindow(window)!;
+                    if (Math.Abs(dialog.Width-.7*monitor.WorkingArea.Width/monitor.Scaling)>2 ||
+                        Math.Abs(dialog.Height-.7*monitor.WorkingArea.Height/monitor.Scaling)>2) throw new Exception("Incorrect collision window size.");
+                    if (tools.Viewport.Bounds.Width<100 || tools.Viewport.Bounds.Height<100) throw new Exception("Collision preview was not laid out.");
+                    using (var frame=new RenderTargetBitmap(new PixelSize((int)dialog.Bounds.Width,(int)dialog.Bounds.Height))) { frame.Render(dialog); frame.Save(Path.Combine(Output,"chest-tools.png")); }
+                    var rows = tools.GetVisualDescendants().OfType<ListBox>().Single();
+                    if (!tools.Viewport.Wireframe || rows.ItemCount != 7) throw new Exception("Expected seven wireframe chest meshes.");
+                    rows.SelectedIndex = 4;
+                    tools.DeleteSelected(); await tools.PreviewReady;
+                    if (rows.ItemCount != 6 || tools.Viewport.Model?.Meshes.Count != 6) throw new Exception("Chest deletion did not update preview.");
+                    await tools.GenerateFromModelAsync();
+                    if (tools.Viewport.Model == null || !rows.Items.OfType<BotwCollisionMesh>().Any(m=>!m.Name.StartsWith("Physical_Col"))) throw new Exception("Chest generation did not use the visual model.");
+                    dialog.Close(); await showing;
+                    if (!ReferenceEquals(list.SelectedItem,actor)) throw new Exception("Closing tools lost map selection.");
+                    Console.WriteLine($"PASS: seven authored chest meshes, {on} green pixels on, zero off; tools opened on chest and returned to map.");
+                    Result=0; Finish(null); return;
+                }
                 if (Section==BotwMapSources.FinalTrial)
                 {
                     var gear = view.Assets.Document.Actors.Single(a => a.Hash == 0x1261df67);
@@ -260,11 +603,9 @@ internal sealed class BotwMapGpuChecks : Application
                     Console.WriteLine($"B-2 checked drop Y {height+2}, flight range {target}");
                     Result=0;Finish(null);return;
                 }
-                if (Section=="G-2")
+                if (Section=="G-2" || poleChecks)
                 {
                     var meshes=view.Viewport.Model!.Meshes;
-                    if (!meshes.Any(m=>m.Name.Contains("Mt_Rock_DeathMt_Wall") && m.Material.Botw is {TerrainRock:true,DepthWrite:true,IsSeal:false}))
-                        throw new Exception("Missing Death Mountain terrain contact material");
                     async Task<byte[]> Capture(string name)
                     {
                         var done=new TaskCompletionSource<(byte[],int,int)>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -281,6 +622,34 @@ internal sealed class BotwMapGpuChecks : Application
                         }
                         finally { view.ModelSurface.FrameCaptured-=Frame; }
                     }
+                    if (poleChecks)
+                    {
+                        var actors = view.Assets.Document.Actors;
+                        var past = actors.Where(a => a.Name == BotwMapVisibility.PastPole).ToArray();
+                        var present = actors.Where(a => a.Name == "TwnObj_HyruleCastleAncientPole_A_01").ToArray();
+                        var mask = view.Viewport.HiddenMeshes;
+                        var parts = meshes.Select((mesh,i) => (id: ShrineSceneAssets.MeshActorIndex(mesh),i)).ToArray();
+                        bool Visible(BotwMapActor a) => parts.Any(p => p.id == a.Index && !mask.Contains(p.i));
+                        if (past.Length != 5 || present.Length != 5 || past.Any(Visible) || !present.All(Visible))
+                            throw new Exception("Unexpected default E-4 castle pillar visibility.");
+                        var flashback = past.MaxBy(a => a.Transform.Position.Z)!;
+                        var current = present.MaxBy(a => a.Transform.Position.Z)!;
+                        view.Viewport.StartFlyAt(current.Transform.Position + new Vector3(0,-12,108));
+                        await view.ModelSurface.WaitForMapUpdateAsync(default);
+                        await Capture("pole-present");
+                        foreach (var p in parts.Where(p => p.id == flashback.Index)) mask.Remove(p.i);
+                        await Capture("pole-overlap");
+                        var list = view.GetVisualDescendants().OfType<ListBox>().Single(l => l.Items.OfType<BotwMapActor>().Any());
+                        list.SelectedItem = flashback;
+                        if (!Visible(flashback) || Visible(current) || present.Count(Visible) != 4)
+                            throw new Exception("Flashback selection did not isolate its pillar.");
+                        list.SelectedItem = null;
+                        if (past.Any(Visible) || !present.All(Visible)) throw new Exception("Pillar preview did not reset.");
+                        Console.WriteLine("PASS: E-4 isolated all five castle pillars and switched the selected flashback.");
+                        Result=0;Finish(null);return;
+                    }
+                    if (!meshes.Any(m=>m.Name.Contains("Mt_Rock_DeathMt_Wall") && m.Material.Botw is {TerrainRock:true,DepthWrite:true,IsSeal:false}))
+                        throw new Exception("Missing Death Mountain terrain contact material");
                     view.Viewport.StartFlyAt(new(1556,540,-2775));view.Viewport.Orbit(0,.75f);
                     await Capture("goron-road");
                     float dist=float.MaxValue;Vector3 point=default;int selected=-1;
@@ -478,7 +847,7 @@ internal sealed class BotwMapGpuChecks : Application
         };
         view.ModelSurface.FrameCaptured += (pixels, width, height) =>
         {
-            if (forestLite || cliffLite || lifecycle || Section is "A-1" or "B-2" or "G-2" or "I-7" or BotwMapSources.FinalTrial) return;
+            if (sheikah || forestLite || cliffLite || lifecycle || poleChecks || Section is "A-1" or "B-2" or "G-2" or "I-7" or BotwMapSources.FinalTrial) return;
             try
             {
                 if (stage < 0)
@@ -510,6 +879,7 @@ internal sealed class BotwMapGpuChecks : Application
                     Dispatcher.UIThread.Post(Request,DispatcherPriority.Background); return;
                 }
                 Console.WriteLine($"GPU {stage}: {view.ModelSurface.LastVisibleMeshes} visible meshes, {view.ModelSurface.LastMaterialUpdates} material updates, {view.ModelSurface.LastRenderMilliseconds:0.00}ms submission; {view.ModelSurface.DepthBits}-bit depth");
+                Console.WriteLine($"Instanced batches: {view.ModelSurface.LastBatches}, draws saved: {view.ModelSurface.LastSavedDraws}, LOD meshes: {view.ModelSurface.LastLodMeshes}, triangles saved: {view.ModelSurface.LastLodSavings}");
                 if(view.ModelSurface.CompiledMapVariants!=warmedVariants)throw new Exception("Camera movement compiled a new map shader");
                 if (view.ModelSurface.DepthBits < 24) throw new Exception("Insufficient map depth precision");
                 var bg = view.Viewport.ViewportBackground;
@@ -970,9 +1340,9 @@ internal sealed class BotwMapGpuChecks : Application
             view.GetVisualDescendants().OfType<ListBox>().Single().SelectedItem=actor;
             if(view.Viewport.ShowModelSelectionBounds)throw new Exception("Map still uses selection bounding boxes");
             var deselect=view.GetVisualDescendants().OfType<Button>().Single(b=>Equals(b.Content,"Deselect"));
-            if(!deselect.IsVisible)throw new Exception("Missing Deselect action");
+            if(!deselect.IsVisible || !deselect.IsEnabled)throw new Exception("Missing Deselect action");
             await Click("Deselect");
-            if(view.Viewport.Selected.Count!=0 || deselect.IsVisible)throw new Exception("Deselect left active selection");
+            if(view.Viewport.Selected.Count!=0 || deselect.IsEnabled)throw new Exception("Deselect left active selection");
             view.GetVisualDescendants().OfType<ListBox>().Single().SelectedItem=actor;
             Console.WriteLine("PASS: actor add/delete UI, preview meshes, undo, selection tint mode and Deselect.");
             Console.WriteLine("PASS: map selection, numeric placement editing, undo/redo and camera retention.");

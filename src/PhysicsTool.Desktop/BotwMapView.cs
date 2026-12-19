@@ -23,9 +23,18 @@ internal sealed class BotwMapView : UserControl
     private bool _hasModScan;
     private readonly PhysicsViewport _view = new() { ShowPhysics = false, ShowParticles = false, ShowColliders = false, ShowBones = false, ShowGrid = false, ShowEmission = true, FlyNavigation = true, CanTransform = false, ShowModelSelectionBounds = false };
     private readonly BotwMapVisibility _visibility = new();
+    private int? _previewPastPole;
     private readonly BotwMapOverlay _overlay;
+    private readonly CheckBox _showCollision = new() { Content = "Show collision" };
+    private readonly TextBlock _collisionStatus = new() { VerticalAlignment = VerticalAlignment.Center };
+    private CancellationTokenSource? _collisionRead;
     private Task? _preparation;
     private CancellationTokenSource? _atlasCancellation;
+    private BotwMapSources? _detailSources;
+    private IReadOnlyList<string>? _overviewRoots;
+    private readonly HashSet<(string,int)> _missingDetail = [];
+    private bool _loadingDetail;
+    private static string AtlasCache => AppDataPaths.CacheFile("botw-section-tiles-v2");
     internal Task AtlasReady { get; private set; } = Task.CompletedTask;
     private readonly TextBox _root = new(), _mod = new(), _search = new() { Watermark = "Search actors" };
     private readonly TextBlock _status = new() { Text = "Choose a section", TextTrimming = Avalonia.Media.TextTrimming.CharacterEllipsis, VerticalAlignment=VerticalAlignment.Center };
@@ -38,10 +47,12 @@ internal sealed class BotwMapView : UserControl
     private readonly Control _browser, _editor;
     private readonly BotwMapSelector _map = new();
     private readonly TabControl _locations = new();
-    private readonly TextBox _shrineSearch = new() { Watermark = "Search shrines", Margin = new Thickness(0, 8) };
+    private readonly TextBox _shrineSearch = new() { Watermark = "Search shrines and dungeons", Margin = new Thickness(0, 8) };
     private readonly ListBox _shrines = new();
     private BotwShrineMap.Entry[] _shrineEntries = [];
     private bool ShrineTab => _locations.SelectedIndex == 1;
+    private readonly Button _generateCollision;
+    private bool _cemuOverlay;
     private readonly Button _openSection, _viewYaml, _deleteSection;
     private HashSet<string> _loosePlacements = [];
     private IReadOnlyList<string> _modRoots = [];
@@ -65,6 +76,17 @@ internal sealed class BotwMapView : UserControl
     internal bool LoadingCoverVisible => _loadingCover.IsVisible;
     internal PhysicsViewport Viewport => _view;
     internal ModelGlControl? ModelSurface { get; }
+    internal CheckBox ParticleEffects { get; } = new() { Content="Particle effects", IsChecked=true, IsVisible=false };
+    internal ComboBox RudaniaStage { get; } = new()
+    {
+        ItemsSource = Enum.GetValues<BotwMapVisibility.FireStage>(), SelectedIndex = 0, MinWidth = 132
+    };
+    private readonly StackPanel _rudaniaSettings = new() { Orientation = Orientation.Horizontal, Spacing = 8, IsVisible = false };
+    internal CheckBox MedohDefeated { get; }
+    internal Task ParticleLoad { get; private set; } = Task.CompletedTask;
+    private CancellationTokenSource? _particleLoad;
+    private BotwPtcl? _effects;
+    private string[] _effectBanks=[];
     internal BotwMapAssets? Assets => _assets;
     internal BotwMapVisibility Visibility => _visibility;
     private sealed record Paths(string Root, string Mod, string Update = "");
@@ -74,6 +96,11 @@ internal sealed class BotwMapView : UserControl
     internal BotwMapView(Window owner, bool graphics = true, string? initialRoot = null, string? initialOverlay = null)
     {
         _owner = owner;
+        _map.ViewChanged += () =>
+        {
+            if (_loadingDetail) _map.NextDetail(_missingDetail); // Restore resident tiles even during another read.
+            else _ = RefineAtlasAsync();
+        };
         _overlay = new(_view, _visibility);
         _actors.ItemTemplate = new FuncDataTemplate<BotwMapActor>((actor, _) => { var text = new TextBlock { Text = actor?.ToString(), TextTrimming = Avalonia.Media.TextTrimming.CharacterEllipsis }; ToolTip.SetTip(text, actor?.ToString()); return text; });
         var shell = new DockPanel();
@@ -101,6 +128,22 @@ internal sealed class BotwMapView : UserControl
         scanRow.Children.Add(_deleteSection);
         ToolTip.SetTip(_highlightMods, "Changed sections stay in color and changed shrines glow blue. Untouched sections are dimmed and untouched shrines are orange. All can still be opened.");
         var preferences = DesktopPreferences.Load();
+        var memory = GC.GetGCMemoryInfo();
+        bool defaultPreload = Environment.Is64BitProcess && memory.TotalAvailableMemoryBytes >= 16_000_000_000L &&
+            memory.HighMemoryLoadThresholdBytes - memory.MemoryLoadBytes >= 6_000_000_000L;
+        var preload = new CheckBox { Content="Preload full map", IsChecked=preferences.PreloadFullMap ?? defaultPreload };
+        ToolTip.SetTip(preload,"Keep all highest-detail tiles in memory while the map editor is open. Uses about 2.9 GB for the Switch map.");
+        scanRow.Children.Add(preload);
+        _map.PreloadFull(preload.IsChecked==true);
+        preload.IsCheckedChanged += (_,_) =>
+        {
+            bool enabled=preload.IsChecked==true;
+            _map.PreloadFull(enabled);
+            if (!_persistPaths) return;
+            try { (DesktopPreferences.Load() with { PreloadFullMap=enabled }).Save(); }
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or JsonException)
+            { _status.Text=UserFacingExceptionFormatter.Format(ex); }
+        };
         var mapMode = new CheckBox { Content = "Performance Mode", IsChecked = preferences.BotwMapPerformanceMode };
         ToolTip.SetTip(mapMode, "Uses simpler shaders and pauses automatic material and actor animations to reduce rendering load. Terrain and cliff textures stay visible.");
         _inputs.Add(mapMode);
@@ -152,7 +195,7 @@ internal sealed class BotwMapView : UserControl
             return row;
         });
         DockPanel.SetDock(_shrineSearch, Dock.Top); shrineBrowser.Children.Add(_shrineSearch); shrineBrowser.Children.Add(_shrines);
-        _locations.ItemsSource = new[] { new TabItem { Header = "Overworld", Content = _map }, new TabItem { Header = "Shrines", Content = shrineBrowser } };
+        _locations.ItemsSource = new[] { new TabItem { Header = "Overworld", Content = _map }, new TabItem { Header = "Shrines and dungeons", Content = shrineBrowser } };
         _locations.SelectedIndex = 0;
         browser.Children.Add(_locations); _browser = browser; _pages.Children.Add(browser);
         _inputs.Add(_locations);
@@ -186,15 +229,29 @@ internal sealed class BotwMapView : UserControl
         Option("Show actor links", false, v => _visibility.Links = v);
         Option("Show map model", true, v => _visibility.Terrain = v);
         Option("Show 3D map model", false, v => _visibility.MapModel = v);
+        MedohDefeated = Option("Medoh defeated", false, v => _visibility.MedohDefeated = v);
+        MedohDefeated.IsVisible = false;
+        _rudaniaSettings.Children.Add(new TextBlock { Text = "Vah Rudania", VerticalAlignment = VerticalAlignment.Center });
+        _rudaniaSettings.Children.Add(RudaniaStage);
+        options.Children.Add(_rudaniaSettings);
+        RudaniaStage.SelectionChanged += (_,_) =>
+        {
+            if (!_rudaniaSettings.IsVisible) return;
+            _visibility.Rudania = RudaniaStage.SelectedItem as BotwMapVisibility.FireStage?;
+            ApplyVisibility();
+        };
         Option("Sunlight", true, v => { if (ModelSurface != null) ModelSurface.DirectIntensity = v ? 1 : 0; });
         bool performanceMode = preferences.BotwMapPerformanceMode;
         var emission = graphics ? Option("Emission", true, v => { if (ModelSurface != null) ModelSurface.EmissionIntensity = v ? 1 : 0; }) : null;
         if (emission != null) emission.IsVisible = !performanceMode;
+        options.Children.Add(ParticleEffects);
+        ParticleEffects.IsCheckedChanged += (_,_) => UpdateParticles();
         mapMode.IsCheckedChanged += (_, _) =>
         {
             bool enabled = mapMode.IsChecked == true;
             if (ModelSurface != null) ModelSurface.PerformanceMode = enabled;
             if (emission != null) emission.IsVisible = !enabled;
+            UpdateParticles();
             if (_persistPaths)
             {
                 try { (DesktopPreferences.Load() with { BotwMapPerformanceMode = enabled }).Save(); }
@@ -203,15 +260,30 @@ internal sealed class BotwMapView : UserControl
             }
         };
         bar.Children.Add(new Button { Content = "Render settings", Flyout = new Flyout { Content = options } });
+        ToolTip.SetTip(_showCollision, "Actor physics: green. Saved Wii U overworld collision: cyan.");
+        _showCollision.IsCheckedChanged += (_, _) => RefreshCollision();
         var speed = new Slider { Minimum = 1, Maximum = 200, Value = 30, Width = 160 };
         ToolTip.SetTip(speed, "Camera speed"); speed.ValueChanged += (_, _) => _view.CameraSpeed = speed.Value; bar.Children.Add(speed); _view.CameraSpeed = 30;
         foreach (var control in bar.Children) control.Margin = new Thickness(0, 0, 8, 8);
-        DockPanel.SetDock(bar, Dock.Top); editor.Children.Add(bar);
+        var collisionOptions = Command("Collision Options", () => Busy ? Task.CompletedTask : CollisionView.OpenMapWindow(owner,this,graphics));
+        collisionOptions.Name = "MapCollisionTools";
+        var top = new DockPanel();
+        var tools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0,8,8,0) };
+        _generateCollision = Command("Generate collision", GenerateCollision);
+        ToolTip.SetTip(_generateCollision,"Bake collision for the selected actor into the mod's overworld tile.");
+        tools.Children.Add(_showCollision); tools.Children.Add(_generateCollision); tools.Children.Add(collisionOptions);
+        DockPanel.SetDock(tools,Dock.Right); top.Children.Add(tools); top.Children.Add(bar);
+        DockPanel.SetDock(top,Dock.Top); editor.Children.Add(top);
         var split = new Grid { ColumnDefinitions = new("250,5,*,5,260") };
         var left = new DockPanel { Margin = new Thickness(8) }; DockPanel.SetDock(_search, Dock.Top); left.Children.Add(_search); left.Children.Add(_actors); split.Children.Add(left);
         var scene = new Grid();
+        _collisionStatus.Margin = new Thickness(8,0);
+        DockPanel.SetDock(_collisionStatus,Dock.Right); footer.Children.Insert(0,_collisionStatus);
         if (graphics) { ModelSurface = new(_view) { FieldEnvironment = true, PerformanceMode = performanceMode }; ModelSurface.RenderFailed += message => _status.Text = message; scene.Children.Add(ModelSurface); }
-        scene.Children.Add(_view); scene.Children.Add(_overlay); scene.Children.Add(new ViewportAxes(_view)); scene.Children.Add(_loadingCover); Grid.SetColumn(scene, 2); split.Children.Add(scene);
+        scene.Children.Add(_view); scene.Children.Add(_overlay); scene.Children.Add(new ViewportAxes(_view));
+        scene.Children.Add(new BotwMapSelector.CameraMap(_view, () => _assets is {} a && !BotwMapSources.IsIndoor(a.Document.Section) ? _map : null, _map));
+        scene.Children.Add(_loadingCover); Grid.SetColumn(scene, 2); split.Children.Add(scene);
         for (int i = 1; i <= 3; i += 2) { var divider = new GridSplitter { HorizontalAlignment = HorizontalAlignment.Stretch, ResizeDirection = GridResizeDirection.Columns }; Grid.SetColumn(divider, i); split.Children.Add(divider); }
         var details = new ScrollViewer { Content = _details }; Grid.SetColumn(details, 4); split.Children.Add(details); editor.Children.Add(split);
         _editor = editor; _pages.Children.Add(editor);
@@ -232,7 +304,10 @@ internal sealed class BotwMapView : UserControl
             e.Handled = true;
             try { await DuplicateActors(); } catch (Exception ex) { await Error(ex); }
         }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
-        _view.TransformPreview += delta => { if (_model != null) _view.SetModelPose(BotwMapAssets.Preview(_model, _moving, delta)); };
+        _view.TransformPreview += delta => {
+            _overlay.ActorDelta=delta; _overlay.InvalidateVisual();
+            if (_model != null) _view.SetModelPose(BotwMapAssets.Preview(_model, _moving, delta));
+        };
         _view.AddHandler(KeyDownEvent,(_,e)=>
         {
             if(!_refreshingViewport && !_view.TransformActive) return;
@@ -247,6 +322,7 @@ internal sealed class BotwMapView : UserControl
         },Avalonia.Interactivity.RoutingStrategies.Tunnel);
         _view.TransformFinished += async delta =>
         {
+            _overlay.ActorDelta=Matrix4x4.Identity; _overlay.InvalidateVisual();
             if (delta == null) { _moving = []; if (_model != null) _view.SetModelPose(_model); return; }
             try { if (delta is { } transform) _assets?.Document.Transform(_moving, transform); await RefreshModel(); }
             catch (Exception ex) { _nextTransform=null; await Error(ex); }
@@ -312,10 +388,64 @@ internal sealed class BotwMapView : UserControl
         if (string.IsNullOrWhiteSpace(_root.Text)) return;
         try { await Scan(); } catch (Exception ex) { _status.Text = UserFacingExceptionFormatter.Format(ex); }
     }
+    internal void UpdateParticles()
+    {
+        if (ModelSurface==null) return;
+        ParticleEffects.IsVisible=!ModelSurface.PerformanceMode && _effectBanks.Length!=0;
+        bool show=ParticleEffects.IsVisible && ParticleEffects.IsChecked==true && _visibility.Actors;
+        if (!show && _effects==null && _particleLoad!=null)
+        {
+            _particleLoad.Cancel();
+            _particleLoad.Dispose();
+            _particleLoad=null;
+        }
+        ModelSurface.BotwParticles=show && _assets!=null ? _effects?.Place(_assets, _visibility) : null;
+        ModelSurface.RequestNextFrameRendering();
+        if (!show || _assets==null || _sources==null || _effects!=null || _particleLoad!=null) return;
+        _particleLoad=new();
+        ParticleLoad=LoadParticles(_assets,new BotwMapSources(_sources.Roots).ForScene(_assets.Document.Section),
+            _effectBanks,_particleLoad.Token);
+    }
+
+    private async Task LoadParticles(BotwMapAssets assets,BotwMapSources sources,string[] banks,CancellationToken token)
+    {
+        List<string> warnings=[];
+        try
+        {
+            var effects=await Task.Run(()=>BotwPtcl.Load(sources,banks,warnings,token),token);
+            if (token.IsCancellationRequested || _assets!=assets) return;
+            assets.Warnings.AddRange(warnings);
+            _effects=effects;
+            if (!effects.HasEffects) _effectBanks=[];
+            UpdateParticles();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (token.IsCancellationRequested || _assets!=assets) return;
+            assets.Warnings.Add("PTCL: "+ex.Message);
+            _effectBanks=[];
+            UpdateParticles();
+        }
+    }
+
+    private void ResetParticles()
+    {
+        _particleLoad?.Cancel();
+        _particleLoad?.Dispose();
+        _particleLoad=null;
+        ParticleLoad=Task.CompletedTask;
+        _effects=null;
+        _effectBanks=[];
+        if (ModelSurface!=null) ModelSurface.BotwParticles=null;
+    }
+
     private void ApplyVisibility()
     {
         if (_model != null && _assets != null)
         {
+            _visibility.ResolveCastlePoles(_assets.Document.Actors, _assets.HasModel, _previewPastPole);
+            UpdateParticles();
             _view.HiddenMeshes.Clear();
             for (int i=0; i<_model.Meshes.Count; i++)
                 if (!_visibility.MeshVisible(_model.Meshes[i], _assets.Document.Actors)) _view.HiddenMeshes.Add(i);
@@ -355,7 +485,14 @@ internal sealed class BotwMapView : UserControl
     {
         _save.IsEnabled = !Busy && _assets != null; _undo.IsEnabled = !Busy && _assets?.Document.CanUndo == true; _redo.IsEnabled = !Busy && _assets?.Document.CanRedo == true;
         _highlightMods.IsEnabled = _hasModScan && !Busy;
-        _openSection.Content = ShrineTab || _map.Shrine!=null ? "Open shrine" : "Open section";
+        _openSection.Content = SelectedLocation switch
+        {
+            BotwMapSources.Naboris => "Open Vah Naboris",
+            BotwMapSources.Rudania => "Open Vah Rudania",
+            BotwMapSources.Medoh => "Open Vah Medoh",
+            BotwMapSources.Ruta => "Open Vah Ruta",
+            _ => ShrineTab || _map.Shrine!=null ? "Open shrine" : "Open section"
+        };
         _openSection.IsEnabled = !Busy && _sources != null && SelectedLocation!=null;
         _openSection.IsVisible = !Busy && _browser.IsVisible;
         _viewYaml.IsVisible = _openSection.IsVisible;
@@ -365,9 +502,11 @@ internal sealed class BotwMapView : UserControl
             new[]{"Static","Dynamic"}.Any(l => _loosePlacements.Contains(Path.GetFullPath(Path.Combine(r,BotwMapSources.PlacementPath(selected,l))))));
         _addActor.IsEnabled = !Busy && _assets != null;
         _duplicateActor.IsEnabled = _deleteActor.IsEnabled = !Busy && SelectedIds().Length > 0;
+        _generateCollision.IsEnabled = !Busy && _cemuOverlay && _assets != null &&
+            BotwMapSources.Sections.Contains(_assets.Document.Section) && _actors.SelectedItems?.Count == 1;
         _deselect.IsEnabled = !Busy && SelectedIds().Length > 0;
     }
-    private void ShowBrowser(bool value) { _browser.IsVisible = value; _editor.IsVisible = !value; Actions(); }
+    private void ShowBrowser(bool value) { _browser.IsVisible = value; _editor.IsVisible = !value; Actions(); RefreshCollision(); }
     private async Task DeleteModSection()
     {
         var paths = InputPaths;
@@ -396,24 +535,30 @@ internal sealed class BotwMapView : UserControl
         if (Busy) return;
         string root = _root.Text?.Trim() ?? "", mod = _mod.Text?.Trim() ?? "";
         _atlasCancellation?.Cancel();
+        _detailSources = null;
         SetBusy(true); _status.Text = "Finding BotW sections...";
         try
         {
             _status.Text = await RefreshSectionCatalog(root, mod, _cancellation!.Token, afterSave:false);
             if (_persistPaths) AtomicFile.WriteAllBytes(SettingsPath, JsonSerializer.SerializeToUtf8Bytes(new Paths(root, mod)));
-            AtlasReady = LoadAtlasAsync(_sources!.Roots, _atlasCancellation = new());
         }
-        catch (OperationCanceledException) { _status.Text = "Scan cancelled."; }
+        catch (OperationCanceledException) { _atlasCancellation?.Cancel(); _detailSources = null; _status.Text = "Scan cancelled."; }
         finally { SetBusy(false); }
     }
 
     private async Task<string> RefreshSectionCatalog(string root, string mod, CancellationToken token, bool afterSave)
     {
-        var (sources, sections, changed, files, modRoots) = await Task.Run(() =>
+        var (vanilla,overlay) = await Task.Run(() =>
         {
-            var vanilla = new BotwMapSources(BotwMapSources.FindRoots(root));
-            var overlay = mod.Length == 0 ? null : new BotwMapSources(BotwMapSources.ModRoots(mod));
-            var combined = overlay == null ? vanilla : new BotwMapSources(overlay.Roots.Concat(vanilla.Roots));
+            return (new BotwMapSources(BotwMapSources.FindRoots(root)),
+                mod.Length == 0 ? null : new BotwMapSources(BotwMapSources.ModRoots(mod)));
+        });
+        var combined = overlay == null ? vanilla : new BotwMapSources(overlay, vanilla);
+        var modRoots = overlay?.Roots ?? [];
+        if (!afterSave)
+            AtlasReady = LoadAtlasAsync(BotwMapAtlas.Sources(root,modRoots,vanilla.Roots), _atlasCancellation = new());
+        var (sections, changed, files) = await Task.Run(() =>
+        {
             HashSet<string> available = [];
             HashSet<string>? modified = mod.Length == 0 ? null : [];
             foreach (string section in BotwMapSources.Sections)
@@ -434,57 +579,95 @@ internal sealed class BotwMapView : UserControl
                 new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
                 .Select(f => { token.ThrowIfCancellationRequested(); return (f.FullName, f.Length, f.LastWriteTimeUtc.Ticks); })
                 .OrderBy(f => f.FullName, StringComparer.Ordinal).ToArray();
-            return (combined, available, modified, files, overlay?.Roots ?? []);
+            return (available, modified, files);
         });
-        bool sameRoots = _sources?.Roots.SequenceEqual(sources.Roots) == true;
+        bool sameRoots = _sources?.Roots.SequenceEqual(combined.Roots) == true;
         bool keepScene = afterSave && _assets != null && ReferenceEquals(_loadedSources,_sources);
-        if (!sameRoots || !_overlayFiles.SequenceEqual(files)) _sources = sources;
+        if (!sameRoots || !_overlayFiles.SequenceEqual(files)) _sources = combined;
         if (keepScene) _loadedSources = _sources;
         _overlayFiles = files;
         _modRoots = modRoots;
         _loosePlacements = files.Select(f => f.FullName).Where(p => p.EndsWith(".smubin",StringComparison.Ordinal))
             .ToHashSet(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         _scannedPaths = new(root, mod);
+        _cemuOverlay = BotwMapDocument.CemuMainFieldRoot(mod) != null;
         _hasModScan = changed != null;
 
-        _map.SetSections(sections, clearMap: !afterSave && !sameRoots, modSections: changed);
-        var catalog=await Task.Run(()=>BotwShrineMap.Catalog(sources,sources.Shrines()));
+        _map.SetSections(sections, clearMap: false, modSections: changed);
+        var catalog=await Task.Run(()=>BotwShrineMap.Catalog(combined,combined.Shrines()));
         _shrineEntries=catalog.Entries; FilterShrines();
         _map.SetShrines(catalog.Pins);
-        if(!afterSave) _map.SetShrineIcon(await Task.Run(()=>BotwShrineMap.Icon(sources)));
+        if(!afterSave) _map.SetShrineIcon(await Task.Run(()=>BotwShrineMap.Icon(combined)));
         int modShrines = changed?.Count(BotwMapSources.IsIndoor) ?? 0;
-        string modCount = changed == null ? "" : $" / {changed.Count-modShrines} mod sections / {modShrines} mod shrines";
-        return $"{sections.Count} MainField sections{modCount} / {_shrineEntries.Length} shrines / {sources.Roots.Count} resource folders";
+        string modCount = changed == null ? "" : $" / {changed.Count-modShrines} mod sections / {modShrines} mod dungeons";
+        return $"{sections.Count} MainField sections{modCount} / {_shrineEntries.Length} shrines and dungeons / {combined.Roots.Count} resource folders";
     }
-    private async Task LoadAtlasAsync(IReadOnlyList<string> roots, CancellationTokenSource cancellation)
+    private async Task LoadAtlasAsync(BotwMapSources sources, CancellationTokenSource cancellation)
     {
-        Dictionary<string,WriteableBitmap> pending = new();
+        _map.ClearTiles(keepOverview:_overviewRoots?.SequenceEqual(sources.Roots)==true);
+        _overviewRoots=sources.Roots;
+        _missingDetail.Clear();
+        string cache = AtlasCache;
         try
         {
-            await Task.Run(() =>
+            foreach (string section in BotwMapSources.Sections)
             {
-                var sources = new BotwMapSources(roots);
-                string cache = AppDataPaths.CacheFile("botw-section-tiles-v1");
-                foreach (string section in BotwMapSources.Sections)
+                var tile = await Task.Run(() =>
                 {
-                    cancellation.Token.ThrowIfCancellationRequested();
-                    if (BotwMapAtlas.ReadTile(sources, section, cache) is not {} tile) continue;
-                    pending.Add(section, BotwMapSelector.CreateTile(tile));
-                }
-                if (pending.Count == 0) throw new FileNotFoundException("No UI/MapTex/MainField map textures found in the selected resources.");
-            });
-            cancellation.Token.ThrowIfCancellationRequested();
-            _map.ReplaceTiles(pending);
-            pending = [];
+                    for (int l=3; l>=0; l--)
+                    {
+                        cancellation.Token.ThrowIfCancellationRequested();
+                        if (BotwMapAtlas.ReadTile(sources,section,l,cache) is {} image)
+                            return l == 3 ? image : BotwMapAtlas.Preview(image);
+                    }
+                    return null;
+                });
+                cancellation.Token.ThrowIfCancellationRequested();
+                if (tile != null) _map.SetTile(section,3,BotwMapSelector.CreateTile(tile),overview:true);
+                else _map.RemoveOverview(section);
+            }
+            if (_map.TileCount == 0) throw new FileNotFoundException("No UI/MapTex/MainField map textures found in the selected resources.");
+            _detailSources = sources;
+            _ = RefineAtlasAsync();
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (Exception ex) { if (!cancellation.IsCancellationRequested && _browser.IsVisible) _status.Text = UserFacingExceptionFormatter.Format(ex); }
         finally
         {
-            foreach (var image in pending.Values) image.Dispose();
             if (_atlasCancellation == cancellation) _atlasCancellation = null;
             cancellation.Dispose();
         }
+    }
+
+    private async Task RefineAtlasAsync()
+    {
+        if (_loadingDetail || _detailSources == null) return;
+        _loadingDetail = true;
+        try
+        {
+            while (_detailSources is {} sources && (_map.NextDetail(_missingDetail) ?? _map.NextWarm(_missingDetail)) is {} next)
+            {
+                try
+                {
+                    string cache = AtlasCache;
+                    var tile = await Task.Run(() => BotwMapAtlas.ReadTile(sources,next.Section,next.Level,cache) is {} texture
+                        ? BotwMapSelector.CreateTile(texture) : null);
+                    if (_detailSources != sources) { tile?.Dispose(); continue; }
+                    if (tile == null) _missingDetail.Add(next);
+                    else if (_map.NextDetail(_missingDetail) == next)
+                        _map.SetTile(next.Section,next.Level,tile,overview:false);
+                    else
+                        _map.CacheDetail(next.Section,next.Level,tile);
+                }
+                catch(Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    if (_detailSources != sources) continue;
+                    _missingDetail.Add(next);
+                    if (_browser.IsVisible) _status.Text = UserFacingExceptionFormatter.Format(ex);
+                }
+            }
+        }
+        finally { _loadingDetail = false; }
     }
 
     internal static async Task ReclaimClosedSectionAsync()
@@ -521,13 +704,13 @@ internal sealed class BotwMapView : UserControl
             var assets = await Task.Run(() => BotwMapAssets.Load(_sources, section, progress, _cancellation!.Token));
             var prepared = await Task.Run(() => { var model = assets.BuildModel(); return (Model: model, Picking: new ShrineModelPicking(model)); });
             _cancellation!.Token.ThrowIfCancellationRequested();
-            if (ModelSurface != null) ModelSurface.ShowSky = !BotwMapSources.IsIndoor(section);
+            if (ModelSurface != null) ModelSurface.ShowSky = BotwMapSources.IsBeast(section) || !BotwMapSources.IsIndoor(section);
             _assets = assets; SetModel(prepared.Model, prepared.Picking); Filter(); ShowBrowser(false);
             var center=BotwMapSources.Center(section);
             var entry=spawn is {} p ? new Vector3(p.X,center.Y,p.Y) : center;
             if (BotwMapSources.IsIndoor(section))
             {
-                var entrance = assets.Document.Actors.FirstOrDefault(a => a.Name == "DgnObj_EntranceElevator_A_01")
+                var entrance = assets.Document.Actors.FirstOrDefault(a => a.Name is "DgnObj_EntranceElevator_A_01" or "DgnObj_WarpPoint_Remains")
                     ?? assets.Document.Actors.FirstOrDefault(a => a.Name == "Entrance" || a.Name == "DestinationAnchor");
                 entry = entrance != null ? entrance.Transform.Position + new Vector3(0, 2, 0)
                     : (prepared.Model.BoundsMinimum + prepared.Model.BoundsMaximum) * .5f;
@@ -540,6 +723,7 @@ internal sealed class BotwMapView : UserControl
             {
                 _status.Text = "Finishing rendering...";
                 await ModelSurface.PrepareMapAsync(new Progress<string>(message => _status.Text = message), _cancellation!.Token);
+                await ParticleLoad.WaitAsync(_cancellation.Token);
             }
             Dispatcher.UIThread.Post(() => _view.Focus(), DispatcherPriority.Loaded);
             Summary();
@@ -550,9 +734,10 @@ internal sealed class BotwMapView : UserControl
     }
     internal void Unload()
     {
+        _detailSources = null;
         _atlasCancellation?.Cancel();
         ClearSection();
-        _sources = null; _scannedPaths = null; _overlayFiles = [];
+        _sources = null; _scannedPaths = null; _cemuOverlay = false; _overlayFiles = [];
         _map.SetSections([]);
         _map.SetShrines([]);_map.SetShrineIcon(null);
         _shrines.ItemsSource = null;
@@ -560,8 +745,15 @@ internal sealed class BotwMapView : UserControl
     }
     private void ClearSection()
     {
+        ResetParticles();
+        ParticleEffects.IsVisible=false;
         _loadedSources = null; _loadedSpawn = null;
+        ClearCollision();
         _view.SetModel(null); _view.ModelItemPicker = null; _view.ModelSelectionBounds = null;
+        MedohDefeated.IsVisible = false;
+        _visibility.MedohDefeated = null;
+        _rudaniaSettings.IsVisible = false;
+        _visibility.Rudania = null;
         _view.Selected.Clear(); _view.HiddenMeshes.Clear(); _view.Data = new(); _model = null; _assets = null; _picking = null;
         _overlay.Assets = null; _actors.ItemsSource = null; _details.Children.Clear();
         if (ModelSurface != null) { ModelSurface.SampleMaterials = null; ModelSurface.SunTexture = null; ModelSurface.RequestNextFrameRendering(); }
@@ -572,6 +764,12 @@ internal sealed class BotwMapView : UserControl
         if (ModelSurface != null)
         {
             ModelSurface.SunTexture = _assets!.SunTexture;
+            var banks=BotwPtcl.Banks(_assets.Document);
+            if (!_effectBanks.SequenceEqual(banks))
+            {
+                ResetParticles();
+                _effectBanks=banks;
+            }
             ModelSurface.KeyLightDirection = null;
             ModelSurface.LightingEnvironment = null;
             ModelSurface.Brightness = _assets.ShrineLightLongitude.HasValue ? 1 : 3;
@@ -581,6 +779,11 @@ internal sealed class BotwMapView : UserControl
                 ModelSurface.KeyLightDirection = _assets.ShrineLightDirection;
             }
         }
+        var placements = _assets!.Document.Actors;
+        _rudaniaSettings.IsVisible = placements.Any(a => a.Name == "RemainsFire") && placements.Any(a => a.Name == "SitRemainsFire");
+        _visibility.Rudania = _rudaniaSettings.IsVisible ? RudaniaStage.SelectedItem as BotwMapVisibility.FireStage? : null;
+        MedohDefeated.IsVisible = placements.Any(a => a.Name == "RemainsWind") && placements.Any(a => a.Name == "SitRemainsWind");
+        _visibility.MedohDefeated = MedohDefeated.IsVisible ? MedohDefeated.IsChecked == true : null;
         foreach (var mesh in model.Meshes.Where(BotwMapMarker.IsMarker)) mesh.Texture = ModelTextures.ActorMarker;
         if (frame) _view.SetModel(model); else _view.SetModelPose(model);
         _view.ModelItemPicker = (origin, direction) => _picking.Pick(origin, direction, _view.HiddenMeshes);
@@ -619,11 +822,93 @@ internal sealed class BotwMapView : UserControl
         foreach (var actor in (_actors.ItemsSource as IEnumerable<BotwMapActor>) ?? []) if (ids.Contains(actor.Index)) _actors.SelectedItems?.Add(actor);
         _selecting = false; Selected();
     }
+    private void ClearCollision()
+    {
+        _collisionRead?.Cancel();
+        _collisionRead = null;
+        _collisionStatus.Text = "";
+        _overlay.Collision = [];
+        _overlay.InvalidateVisual();
+    }
+    internal (BotwMapSources Sources, BotwMapActor Actor, string Section)? CollisionSelection()
+    {
+        if (!_editor.IsVisible || _assets==null || _sources==null || _actors.SelectedItems?.Count!=1 ||
+            _actors.SelectedItem is not BotwMapActor actor) return null;
+        return (new BotwMapSources(_sources.Roots).ForScene(_assets.Document.Section),actor,_assets.Document.Section);
+    }
+    internal VisualModelData? CollisionSourceModel(string actor) => _assets?.LocalModel(actor);
+    internal (string Dump,string Mod)? ActorCollisionOverlay => _scannedPaths is { Mod.Length: > 0 } p ? (p.Root,p.Mod) : null;
+    internal void RefreshActorCollision() => RefreshCollision();
+    private async void RefreshCollision()
+    {
+        ClearCollision();
+        if (_editor?.IsVisible != true || _assets == null || _sources == null) return;
+        string section = _assets.Document.Section;
+        if (_showCollision.IsChecked != true) return;
+        if (_actors.SelectedItems?.Count != 1 || _actors.SelectedItem is not BotwMapActor actor)
+        {
+            _collisionStatus.Text = "Select one actor to view collision.";
+            return;
+        }
+        using var read = new CancellationTokenSource();
+        _collisionRead = read;
+        var token = read.Token;
+        var roots = _sources.Roots;
+        string? mod = _scannedPaths?.Mod;
+        _collisionStatus.Text = "Reading collision...";
+        try
+        {
+            await Task.Delay(90,token);
+            var (wires, summary, detail) = await Task.Run(() =>
+            {
+                // Generating a mod's first tile may have created its content directory since the scan.
+                var sources = new BotwMapSources(string.IsNullOrEmpty(mod) ? roots : BotwMapSources.ModRoots(mod).Concat(roots));
+                var drawn = new List<BotwMapOverlay.Wire>();
+                var notes = new List<string>();
+                if (BotwMapSources.Sections.Contains(section))
+                    try { drawn.AddRange(BotwPlacementCollision.ReadSaved(sources,section,actor.Hash,token).Select(BotwMapOverlay.Wire.From)); }
+                    catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { notes.Add("Baked: "+ex.Message); }
+                int baked=drawn.Count;
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    var geometry=BotwPlacementCollision.ReadActor(sources.ForScene(section),actor.Name,token);
+                    var matrix=Matrix4x4.CreateScale(geometry.Scale)*actor.Matrix;
+                    foreach (var mesh in geometry.Meshes)
+                    {
+                        var wire=BotwMapOverlay.Wire.From(mesh);
+                        drawn.Add(wire with { ActorOwned=true, Vertices=Array.ConvertAll(wire.Vertices,v=>Vector3.Transform(v,matrix)) });
+                    }
+                    if (geometry.Partial) notes.Add("Some actor shapes are unsupported or bone-bound.");
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { notes.Add("Actor: "+ex.Message); }
+                return (drawn.ToArray(), $"Actor: {drawn.Count-baked}   Baked: {baked}"+(notes.Count>0 ? " (partial)" : ""),string.Join("\n",notes));
+            }, token);
+            if (token.IsCancellationRequested) return;
+            _overlay.Collision = wires;
+            _overlay.InvalidateVisual();
+            _collisionStatus.Text = summary;
+            ToolTip.SetTip(_collisionStatus,detail.Length==0 ? "Actor physics in green; baked collision in cyan." : detail);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (!token.IsCancellationRequested) _collisionStatus.Text = UserFacingExceptionFormatter.Format(ex);
+        }
+        finally { if (_collisionRead == read) _collisionRead = null; }
+    }
     private void Selected()
     {
         if (_selecting) return;
+        RefreshCollision();
         _details.Children.Clear(); _view.Selected.Clear(); _view.ModelSelectionBounds = null;
         int[] ids = SelectedIds(); foreach (int id in ids) _view.Selected.Add(id); _view.CanTransform = ids.Length > 0;
+        int? pastPole = ids.Length == 1 && _actors.SelectedItem is BotwMapActor { Name: BotwMapVisibility.PastPole } past ? past.Index : null;
+        if (_previewPastPole != pastPole)
+        {
+            _previewPastPole = pastPole;
+            ApplyVisibility();
+        }
         var bounds = ids.Select(i => _picking?.Bounds(i)).OfType<(Vector3, Vector3)>().ToArray();
         if (bounds.Length > 0) _view.ModelSelectionBounds = (bounds.Select(b => b.Item1).Aggregate(Vector3.Min), bounds.Select(b => b.Item2).Aggregate(Vector3.Max));
         if (_actors.SelectedItem is BotwMapActor actor)
@@ -664,6 +949,34 @@ internal sealed class BotwMapView : UserControl
             }
         }
         _view.InvalidateVisual(); ModelSurface?.RequestNextFrameRendering(); Actions();
+    }
+    private async Task GenerateCollision()
+    {
+        if (Busy || !_generateCollision.IsEnabled || _assets == null || _scannedPaths is not {} paths ||
+            _actors.SelectedItem is not BotwMapActor actor) return;
+        var doc = _assets.Document;
+        if(CollisionSelection() is not {} selected) return;
+        bool bake;
+        SetBusy(true);
+        try { bake=await Task.Run(()=>BotwPlacementCollision.UsesPlacementBake(selected.Sources,actor.Name)); }
+        finally { SetBusy(false); }
+        if(!bake)
+        {
+            await CollisionView.OpenMapWindow(_owner,this,ModelSurface!=null,generateMissing:true);
+            return;
+        }
+        if (doc.Dirty) throw new InvalidOperationException("Export placements before generating collision.");
+        if (!await Dialogs.Confirm(_owner, "Generate baked collision",
+            $"Bake the authored fixed collision for {actor.Name} ({actor.Hash:x8}) into {doc.Section} now? This updates the mod's collision tile and its RSTB if needed.")) return;
+        SetBusy(true);
+        try
+        {
+            var message = await Task.Run(() => BotwPlacementCollision.Generate(doc, actor, paths.Root, paths.Mod));
+            if (_showCollision.IsChecked == true) RefreshCollision();
+            else _showCollision.IsChecked = true;
+            _saveNotice.Text = message; _saveNotice.IsVisible = true; _noticeTimer.Stop(); _noticeTimer.Start();
+        }
+        finally { SetBusy(false); }
     }
     private async Task ApplyProperties(BotwMapActor actor, string name, Dictionary<string,string> edits)
     {
@@ -787,7 +1100,7 @@ internal sealed class BotwMapView : UserControl
         var paths = _scannedPaths ?? throw new InvalidOperationException("Scan the map folders first.");
         bool field = BotwMapSources.Sections.Contains(doc.Section);
         string path = paths.Mod;
-        if (!field || BotwMapDocument.CemuMainFieldRoot(path) == null)
+        if (BotwMapDocument.CemuMainFieldRoot(path) == null)
         {
             var folders = await _owner.StorageProvider.OpenFolderPickerAsync(new() { Title = "Export placements to folder" });
             if (folders.FirstOrDefault()?.TryGetLocalPath() is not { } selected) return;
@@ -802,6 +1115,8 @@ internal sealed class BotwMapView : UserControl
                 if (plan?.Unreadable == true && !await Dialogs.Confirm(_owner, "Prepare loose MainField", plan.Message+"\n\n"+plan.Target)) return;
                 await Task.Run(() => doc.ExportCemuMainField(path, paths.Root, plan));
             }
+            else if (!field && BotwMapDocument.CemuShrineTarget(path, doc.Section) != null)
+                await Task.Run(() => doc.ExportCemuShrine(path, paths.Root));
             else await Task.Run(() => doc.Export(path, _sources!.Roots.Append(paths.Root)));
             string? refreshWarning = null;
             string? relative = paths.Mod.Length == 0 ? null : Path.GetRelativePath(paths.Mod, path);
@@ -813,6 +1128,7 @@ internal sealed class BotwMapView : UserControl
                 { refreshWarning = "Section list could not refresh: " + UserFacingExceptionFormatter.Format(ex); }
             }
             _saveNotice.Text = $"{doc.Section} saved";
+            RefreshCollision();
             ToolTip.SetTip(_saveNotice, path);
             _saveNotice.IsVisible = true;
             _noticeTimer.Start();

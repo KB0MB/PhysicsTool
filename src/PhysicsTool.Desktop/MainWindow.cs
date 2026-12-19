@@ -25,6 +25,7 @@ public sealed partial class MainWindow : Window
     public EditorSession DonorSession { get; } = new();
     private readonly Button _swap, _file;
     private readonly MenuItem _save, _saveAs, _export;
+    private readonly Button _mapEditing, _iconTool;
     private readonly PhysicsViewport _viewport = new() { ShowParticles = false, ShowColliders = false, ShowEmission = true };
     public PhysicsViewport Viewport => _viewport;
     public ModelGlControl? ModelSurface { get; }
@@ -101,9 +102,8 @@ public sealed partial class MainWindow : Window
         Add(toolbar, "New", async () => { if (await CanReplace()) await NewDocument(); });
         Add(toolbar, "Open Physics", async () => await OpenDocument());
         Add(toolbar, "Open Actor", async () => await OpenActorBrowser());
-        Add(toolbar, "Collision", () => ShowCollision(graphics));
-        Add(toolbar, "Map Editing", ShowMapEditor).Name = "MapEditing";
-        Add(toolbar, "Icon Tool", ShowIconTool).Name = "IconTool";
+        _mapEditing = Add(toolbar, "Map Editing", ShowMapEditor); _mapEditing.Name = "MapEditing";
+        _iconTool = Add(toolbar, "Icon Tool", ShowIconTool); _iconTool.Name = "IconTool";
         _swap = _overview.SwapButton;
         _save = MenuCommand("Save", () => SaveDocument()); _save.Name = "SavePhysics";
         _saveAs = MenuCommand("Save as...", () => SaveDocument(true));
@@ -458,6 +458,7 @@ public sealed partial class MainWindow : Window
     }
     private void UpdateActions()
     {
+        _mapEditing.IsVisible = _iconTool.IsVisible = !IsEditorVisible && !IsActorMode;
         var ready = Session.HasSelectedEntry;
         var editing = ready && !_timer.IsEnabled && !Session.Document.IsHelperBoneSidecar && !Session.Document.IsHkrg && !Session.Document.IsPreviewOnly;
         _relationshipDetails.IsEnabled = editing && !IsActorMode;

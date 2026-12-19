@@ -543,8 +543,9 @@ void MaterialPass()
     float alpha = shape.cShapeParam.x * mat.gsys_xlu_zprepass_alpha;
 #endif
 
-#if gsys_renderstate != 0
-    // Translucent / alpha-blended: use transparency source
+#if gsys_renderstate >= 2
+    // Only translucent and custom states blend. Mask coverage is already
+    // resolved by AlphaTest in the forward pass.
     float outAlpha = GetSourceChannel(uking_transparency_color, uking_transparency_channel).w * alpha;
 #else
     float outAlpha = alpha;

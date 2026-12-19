@@ -143,6 +143,48 @@ internal static class BotwCollisionFileImporter
         return found;
     }
 
+    internal static void ExtractInstance(hkpStaticCompoundShapeInstance instance, string name, List<BotwCollisionMesh> meshes)
+    {
+        var unsupported = new HashSet<string>();
+        ExtractShape(instance.m_shape, DecodeStaticCompoundTransform(instance.m_transform), name, meshes, unsupported, 0);
+        if (unsupported.Count != 0)
+            throw new NotSupportedException("Unsupported baked collision: " + string.Join(", ", unsupported));
+    }
+
+    internal static bool ReadActorBodies(byte[] data, HashSet<string> names, List<BotwCollisionMesh> meshes)
+    {
+        var root = new PackFileDeserializer().Deserialize(new BinaryReaderEx(data));
+        var unsupported = new HashSet<string>();
+        foreach (var body in FindObjects<hkpRigidBody>(root))
+        {
+            if (!names.Remove(body.m_name)) continue;
+            var frame = body.m_motion.m_motionState.m_transform;
+            frame.M14=frame.M24=frame.M34=0; frame.M44=1;
+            ExtractShape(body.m_collidable?.m_shape,frame,body.m_name,meshes,unsupported,0);
+        }
+        return names.Count==0 && unsupported.Count==0;
+    }
+
+    internal static bool AddInlinePrimitive(AampReadObject shape,string name,string material,List<BotwCollisionMesh> meshes)
+    {
+        var a=shape.Find("translate_0")?.AsVector3() ?? Vector3.Zero;
+        var b=shape.Find("translate_1")?.AsVector3() ?? Vector3.Zero;
+        float radius=shape.Find("radius")?.AsSingle() ?? 0;
+        var frame=Matrix4x4.Identity;
+        (List<Vector3>,List<int>) geometry;
+        switch(shape.Find("shape_type")?.AsString())
+        {
+            case "sphere" when radius>0: geometry=CreateSphere(radius); frame.Translation=a; break;
+            case "capsule" when radius>0: geometry=CreateCapsule(a,b,radius); break;
+            case "cylinder" when radius>0: geometry=CreateCylinder(a,b,radius); break;
+            case "box" when (shape.Find("rotate")?.AsVector3() ?? Vector3.Zero)==Vector3.Zero:
+                geometry=CreateBox(b*.5f); frame.Translation=a; break;
+            default: return false;
+        }
+        AddMesh(meshes,name,geometry,frame,material);
+        return true;
+    }
+
     private static void ExtractShape(
         hkpShape? shape,
         Matrix4x4 transform,

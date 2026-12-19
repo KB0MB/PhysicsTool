@@ -18,11 +18,24 @@ internal static class TotkTerrainChecks
         water[(2 * 68 + 2) * 8 + 7] = 7;
         var sample = TotkTerrainWater.ReadSample(water, 2, 2, 800f / 65535);
         Require(Math.Abs(sample.Height - 105.89761f) < .002f && sample.Material == 7, "Water RGBA16 height/material decoding");
+        Require(sample.Current == Vector2.Zero, "Empty flow channels must not create a current");
+        int flow = (2 * 68 + 2) * 8 + 2;
+        BinaryPrimitives.WriteUInt16LittleEndian(water.AsSpan(flow), 32767);
+        BinaryPrimitives.WriteUInt16LittleEndian(water.AsSpan(flow + 2), 32768);
+        Require(TotkTerrainWater.ReadSample(water, 2, 2, 1).Current == Vector2.Zero, "Still water must not drift");
+        BinaryPrimitives.WriteUInt16LittleEndian(water.AsSpan(flow), 65535);
+        BinaryPrimitives.WriteUInt16LittleEndian(water.AsSpan(flow + 2), 0);
+        Require(TotkTerrainWater.ReadSample(water, 2, 2, 1).Current == new Vector2(1, -1), "Water current axes or signs");
         Bad(() => TotkTerrainWater.ReadSample(water[..^1], 2, 2, 1));
         Require(TotkTerrain.TryCell("Banc/MainField/B-7_Static.bcett.byml.zs", out var x, out var z) && x == -4000 && z == 2000, "B-7 mapping");
-        foreach (string path in new[] { "MainField/A-0_Static.bcett.byml.zs", "MinusField/B-7_Static.bcett.byml.zs", "MainField/Merged/B-7.bcett.byml.zs", "MainField/K-1", "SmallDungeon/Dungeon004_Static.bcett.byml.zs" })
-            Require(TotkTerrain.Load("nonexistent", path) == null, "Non-MainField path must not read terrain: " + path);
+        Require(TotkTerrain.TryCell("MinusField/B-7_Static.bcett.byml.zs", out var dx, out var dz, out var layer)
+            && dx == x && dz == z && layer.Name == "MinusField" && layer.HeightOffset == -1300, "Depths coordinates");
+        foreach (string path in new[] { "MainField/A-0_Static.bcett.byml.zs", "MinusField/Merged/B-7_Static.bcett.byml.zs", "MainField/Merged/B-7.bcett.byml.zs", "MainField/K-1", "SmallDungeon/Dungeon004_Static.bcett.byml.zs" })
+            Require(TotkTerrain.Load("nonexistent", path) == null, "Non-field path must not read terrain: " + path);
         Require(TotkTerrainFormat.ArchiveName("5700002603") == "700002600", "Archive sibling grouping");
+        Require(TotkDepthsShell.Offset(unchecked((int)0xffe00fff), 4) == new Vector3(-1f/128, 1f/64, -1f/128),
+            "Signed Depths patch coordinates");
+        Require(TotkDepthsShell.Offset(128, 5) == TotkDepthsShell.Offset(256, 4), "Shared edge at different quad scales");
         int n = TotkTerrainFormat.Samples, width = TotkTerrainFormat.Width;
         var height = new byte[n * 2]; var expected = new ushort[n];
         for (int row = 0; row < width; row++)
@@ -83,17 +96,24 @@ internal static class TotkTerrainChecks
         var ground = model.Meshes.Where(m => m.Name.StartsWith("terrain:")).ToArray();
         Require(ground.Length == 100, "B-7 chunk coverage");
         Require(ground.Sum(m => m.Indices.Length / 3) is > 400000 and < 500000, "Triangle budget and native hole removal");
-        Require(model.BoundsMinimum.X == -4000 && model.BoundsMaximum.X == -3000 && model.BoundsMinimum.Z == 2000 && model.BoundsMaximum.Z == 3000, "B-7 bounded world coordinates");
+        var groundPoints = ground.SelectMany(m => m.Vertices.Chunk(8)).ToArray();
+        Require(groundPoints.Min(v => v[0]) == -4000 && groundPoints.Max(v => v[0]) == -3000 &&
+            groundPoints.Min(v => v[2]) == 2000 && groundPoints.Max(v => v[2]) == 3000, "B-7 bounded ground coordinates");
         Require(model.BoundsMinimum.Y is > 70 and < 150 && model.BoundsMaximum.Y is > 300 and < 400, "Native nonflat height bounds");
         Require(!terrain.Warnings.Any(w => w.StartsWith("Terrain archive") || w.Contains("incomplete") || w.StartsWith("Terrain MaterialAlb") || w.StartsWith("Terrain material ID")), string.Join("\n", terrain.Warnings));
         var edges = new Dictionary<(float X, float Z), (float Y, Vector3 N)>();
         int shared = 0; bool referenceFound = false, colored = false;
+        int minDetail = 255, maxDetail = 0;
         foreach (var mesh in ground)
         {
             Require(mesh.Name.StartsWith("terrain:") && mesh.Vertices.Length == 51 * 51 * 8, "Stable chunk shape and nonactor names");
             Require(mesh.Texture is { Width: 512, Height: 512 } && mesh.Texture.Pixels.Length == 512 * 512 * 4, "High resolution baked texture");
             for (int p = 0; p < mesh.Texture!.Pixels.Length; p += 4)
+            {
                 colored |= mesh.Texture.Pixels[p] != mesh.Texture.Pixels[p + 1] || mesh.Texture.Pixels[p + 1] != mesh.Texture.Pixels[p + 2];
+                minDetail = Math.Min(minDetail, mesh.Texture.Pixels[p + 3]);
+                maxDetail = Math.Max(maxDetail, mesh.Texture.Pixels[p + 3]);
+            }
             for (int i = 0; i < mesh.Vertices.Length; i += 8)
             {
                 var v = mesh.Vertices; var normal = new Vector3(v[i + 3], v[i + 4], v[i + 5]);
@@ -110,6 +130,23 @@ internal static class TotkTerrainChecks
             foreach (uint index in mesh.Indices) Require(index < mesh.Vertices.Length / 8, "Index range");
         }
         Require(shared > 9000 && referenceFound && colored, "Native seam/height/material evidence missing");
+        if (File.Exists(Path.Combine(root,"TexToGo","MaterialCmb.txtg")))
+        {
+            Require(!terrain.Warnings.Any(w => w.StartsWith("Terrain MaterialCmb")), string.Join("\n",terrain.Warnings));
+            Require(maxDetail - minDetail > 8, "Expected non-flat MaterialCmb micro-height");
+            Console.WriteLine($"B-7 material detail range: {minDetail}..{maxDetail}");
+            var surface = ground[0].Material.Terrain ?? throw new Exception("Missing live terrain surface");
+            Require(ground.All(m => ReferenceEquals(surface,m.Material.Terrain)), "Surface must be shared by all chunks");
+            Require(surface.Origin == new Vector2(-4000,2000) && surface.Pages.Length == 256 &&
+                surface.Pages.All(p => p.W >= 0 && p.W < surface.Nodes.Length && p.Z > 0), "B-7 page table");
+            Require(surface.Nodes.All(n => n.Length == TotkTerrainFormat.Samples*4), "Terrain node stride");
+            Require(surface.Materials.Length == 128 && surface.Materials.Any(m => m.Z >= 0) &&
+                surface.Materials.All(m => m.Z < surface.Albedo.Length) && surface.Albedo.Length == surface.Detail.Length,
+                "Terrain material slices");
+            long bytes = surface.Albedo.Concat(surface.Detail).Sum(t => t.Pixels.LongLength);
+            Require(bytes <= (128L << 20), "Terrain material budget");
+            Console.WriteLine($"B-7: {surface.Nodes.Length} native pages, {surface.Albedo.Length} texture pairs, {bytes >> 20} MiB.");
+        }
         Require(terrain.StartPosition.X is >= -4000 and <= -3000 && terrain.StartPosition.Y > model.BoundsMinimum.Y, "Terrain start position");
         Console.WriteLine($"B-7 terrain: {model.Meshes.Count} chunks, {model.TriangleCount:N0} triangles, Y={model.BoundsMinimum.Y:F3}..{model.BoundsMaximum.Y:F3}, {shared} shared border vertices; native checks passed.");
     }
@@ -119,15 +156,35 @@ internal static class TotkTerrainChecks
         var terrain = TotkTerrain.Load(root, "Banc/MainField/F-4_Static.bcett.byml.zs")!;
         var water = terrain.Model.Meshes.Where(m => m.Name.StartsWith("water:")).ToArray();
         Require(water.Length > 0, "Native F-4 water missing");
+        int shoreline = 0, transition = 0, flowing = 0;
         Require(!terrain.Warnings.Any(w => w.StartsWith("Terrain water")), string.Join("\n", terrain.Warnings));
         foreach (var mesh in water)
         {
             Require(mesh.Texture?.AlphaMode == HKCLTool.VisualModelAlphaMode.Blend && ShrineSceneAssets.MeshActorIndex(mesh) == null, "Water is not a translucent nonactor mesh");
             Require(mesh.Vertices.All(float.IsFinite), "Nonfinite water vertex");
+            if (mesh.Material.Field is { Water: true } field)
+            {
+                var currents = field.Currents ?? throw new Exception("Missing water currents");
+                Require(currents.Length == mesh.Vertices.Length / 8 && currents.All(v => v.LengthSquared() <= 2),
+                    "Missing or invalid vertex current");
+                flowing += currents.Count(v => v.LengthSquared() > 1e-8f);
+            }
             for (int i = 0; i < mesh.Vertices.Length; i += 8)
-                Require(mesh.Vertices[i] is >= 0 and <= 1000 && mesh.Vertices[i + 2] is >= -1000 and <= 0 && mesh.Vertices[i + 4] == 1, "Water escaped F-4 bounds or has invalid normals");
+            {
+                Require(mesh.Vertices[i] is >= -1000 and <= 2000 && mesh.Vertices[i + 2] is >= -2000 and <= 1000 && mesh.Vertices[i + 4] == 1, "Water escaped the F-4 preview or has invalid normals");
+                float coverage = 1 + mesh.Vertices[i+7];
+                Require(coverage is >= 0 and <= 1, "Invalid water coverage");
+                if (mesh.Vertices[i+6] == 0)
+                {
+                    Require(coverage == 0, "Clipped water edge must be transparent");
+                    shoreline++;
+                }
+                else if (coverage is > 0 and < 1) transition++;
+            }
             foreach (uint index in mesh.Indices) Require(index < mesh.Vertices.Length / 8, "Water index out of bounds");
         }
+        Require(shoreline > 0 && transition > 0, "Missing shoreline fade on F-4 water");
+        Require(flowing > 0, "F-4 water has no directional flow");
         var waterModel = new HKCLTool.VisualModelData(); waterModel.Meshes.AddRange(water);
         var picking = new ShrineModelPicking(waterModel);
         Require(picking.Pick(new(500, 1000, -500), -Vector3.UnitY, new HashSet<int>()) == null, "Water prevents picking actors underneath");

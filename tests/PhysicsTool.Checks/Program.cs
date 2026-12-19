@@ -18,6 +18,9 @@ internal static class Program
     {
         try
         {
+            if (args.Length == 4 && args[0] == "--armor-wind-plan") { ArmorWindPlan.Run(args[1], args[2], args[3]); return 0; }
+            if (args.Length == 2 && args[0] == "--botw-clusters") { BotwClusterChecks.Run(args[1]); return 0; }
+            if(args.Length==5 && args[0]=="--botw-generate-collision") { BotwCollisionGenerationChecks.Run(args[1],args[2],args[3],uint.Parse(args[4])); return 0; }
             if(args.Length==3 && args[0]=="--botw-baked-move") { BotwBakedMoveChecks.Run(args[1],args[2]); return 0; }
             if(args.Length==2 && args[0]=="--botw-dragon-preview") { BotwDragonPreviewChecks.Run(args[1]); return 0; }
             if(args.Length==3 && args[0]=="--botw-placement-flags") { BotwPlacementFlagChecks.Run(args[1], args[2]); return 0; }
@@ -40,11 +43,17 @@ internal static class Program
                 AppBuilder.Configure<ZoraFinSquatGpu>().UsePlatformDetect().UsePhysicsToolRendering().WithInterFont().StartWithClassicDesktopLifetime([]);return ZoraFinSquatGpu.Result;
             }
             if (args.Length >= 2 && args[0] == "--botw-terrain") { BotwTerrainChecks.Run(args[1]); return 0; }
+            if (args.Length == 3 && args[0]=="--botw-map-atlas")
+            {
+                AppBuilder.Configure<App>().UseSkia().WithInterFont().UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing=false }).SetupWithoutStarting();
+                BotwMapChecks.Atlas(args[1],args[2]); return 0;
+            }
             if (args.FirstOrDefault() == "--botw-map-pointer")
             {
                 AppBuilder.Configure<App>().UseSkia().WithInterFont().UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }).SetupWithoutStarting();
                 BotwMapChecks.Selector(); return 0;
             }
+            if (args.Length is 3 or 4 && args[0] == "--botw-map-sources") { BotwMapChecks.ReportPlacementSources(args[1], args[2], args.ElementAtOrDefault(3)); return 0; }
             if (args.Length >= 2 && args[0] == "--botw-map") { BotwMapChecks.Run(args[1]); if (args.Length >= 4) BotwMapChecks.Native(args[2], args[3], args[1], args.Length > 4 ? args[4] : null); return 0; }
             if (args.Length >= 4 && args[0] == "--botw-map-gpu")
             {
@@ -196,6 +205,7 @@ internal static class Program
                 AppBuilder.Configure<IconReferenceChecks>().UsePlatformDetect().StartWithClassicDesktopLifetime([]);
                 return IconReferenceChecks.Result;
             }
+            if (args.Length >= 3 && args[0] == "--totk-map-materials") { TotkMaterialChecks.InspectMap(args[1],args.Skip(2)); return 0; }
             if (args.Length >= 2 && args[0] == "--totk-icon-dyes") { TotkIconDyeChecks.Run(args[1]); return 0; }
             if (args.Length >= 2 && args[0] == "--auto-materials") { AutoMaterialChecks.Run(args[1]); return 0; }
             if (args.Length >= 3 && args[0] == "--auto-materials-gpu")
@@ -362,6 +372,12 @@ internal static class Program
             {
                 AppBuilder.Configure<ViewportDepthChecks>().UsePlatformDetect().UsePhysicsToolRendering().WithInterFont().StartWithClassicDesktopLifetime([]); return ViewportDepthChecks.Result;
             }
+            if (args.Length >= 3 && args[0] == "--totk-all-scene-textures")
+                return TotkTextureAudit.Run(args[1],args[2],args.ElementAtOrDefault(3));
+            if (args.Length >= 2 && args[0] == "--totk-texture-variants")
+            { ShrineTextureChecks.CheckFormatVariants(args[1]); return 0; }
+            if (args.Length >= 4 && args[0] == "--totk-scene-texture-audit")
+            { ShrineTextureChecks.Audit(args[1],args[2],args.Skip(3)); return 0; }
             if (args.Length >= 3 && args[0] == "--shrine-textures")
             { ShrineTextureChecks.Run(args[1], args[2]); return 0; }
             if (args.Length >= 3 && args[0] == "--shrine-ground-control")
@@ -372,6 +388,11 @@ internal static class Program
             { ShrinePopulationChecks.Native(args[1]); return 0; }
             if (args.Length >= 2 && args[0] == "--shrine-collision-moves")
             { ShrinePlacementChecks.Compounds(args[1]); return 0; }
+            if (args.Length >= 3 && args[0] == "--totk-section-picker")
+            {
+                AppBuilder.Configure<App>().UseSkia().WithInterFont().UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }).SetupWithoutStarting();
+                UiLanguage.Initialize("en"); ShrineSceneChecks.Picker(args[1],args[2]); return 0;
+            }
             if (args.Length >= 3 && args[0] == "--shrine-scene")
             {
                 AppBuilder.Configure<App>().UseSkia().WithInterFont().UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }).SetupWithoutStarting();
@@ -609,8 +630,9 @@ internal static class Program
             {
                 ModelBindingChecks.RunBfres(args[1]); return 0;
             }
-            if (args.FirstOrDefault() == "--gpu-actor")
+            if (args.FirstOrDefault() is "--gpu-actor" or "--gpu-basecamp-scaffold")
             {
+                ActorGpuChecks.CheckScaffold = args[0] == "--gpu-basecamp-scaffold";
                 ActorGpuChecks.Output = Path.GetFullPath(args[1]); Directory.CreateDirectory(ActorGpuChecks.Output);
                 ActorGpuChecks.PathToActor = args[2];
                 ActorGpuChecks.ResourceRoots = args.Skip(3).ToArray();

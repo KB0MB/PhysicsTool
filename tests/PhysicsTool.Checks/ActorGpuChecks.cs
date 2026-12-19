@@ -16,6 +16,7 @@ internal sealed class ActorGpuChecks : Application
     public static string[] ResourceRoots = [];
     public static string PathToModel = "", PathToAnimation = "", PathToPhysics = "";
     public static int Result = 1;
+    internal static bool CheckScaffold;
     public override void Initialize() => Styles.Add(new FluentTheme());
     public override void OnFrameworkInitializationCompleted()
     {
@@ -38,7 +39,111 @@ internal sealed class ActorGpuChecks : Application
                 else await window.LoadActorPathAsync(PathToActor, ResourceRoots,
                     System.IO.Path.GetFileName(PathToActor) == "TitleBG.pack" ? "Actor/Pack/GameROMPlayer.sbactorpack" : null);
                 window.Viewport.ShowPhysics = false;
+                string actorFile=Path.GetFileName(PathToActor);
+                bool sludge = actorFile is "FldObj_Tar_S_04.pack.zs" or "FldObj_SludgeFall_A_01.pack.zs" or "FldObj_SludgeFallBottom_A_02.pack.zs";
+                if (sludge) window.Viewport.ShowEmission = true;
                 var first = await Capture("actor-rest.png");
+                if (actorFile is "TwnObj_BaseCampWall_A_05.pack.zs" or "TwnObj_BaseCampWall_A_06.pack.zs" or
+                    "TwnObj_BaseCampGate_A_01.pack.zs" or "TwnObj_BaseCampGate_A_02.pack.zs")
+                {
+                    var meshes = window.Viewport.Model!.Meshes;
+                    for (int i = 0; i < meshes.Count; i++) window.Viewport.SetMeshVisible(i, false);
+                    var empty = await Capture("actor-hidden.png");
+                    for (int i = 0; i < meshes.Count; i++)
+                        if (meshes[i].Material.Totk?.Textures[2]?.Name == "CmnTex_Wall_BaseCampLeaking_A_Alb")
+                            window.Viewport.SetMeshVisible(i, true);
+                    var boards = await Capture("wall-boards.png");
+                    int solidWood = 0;
+                    for (int i = 0; i < boards.Length; i += 4)
+                    {
+                        if (boards.AsSpan(i, 4).SequenceEqual(empty.AsSpan(i, 4))) continue;
+                        if (boards[i+3] == 255 && boards[i] > 30 && boards[i] > boards[i+2]) solidWood++;
+                    }
+                    if (solidWood < 1000) throw new Exception($"Missing opaque wall boards: {solidWood} wood pixels.");
+                    Console.WriteLine($"PASS: {actorFile} renders {solidWood} solid wood pixels.");
+                    Result = 0; Finish(null); return;
+                }
+                if (sludge || actorFile is "FldObj_ZonauFallingParts_B_L_11.pack.zs" or "DgnObj_ZonauShrineEntrance_A_01.pack.zs"
+                    or "FldObj_RockZoraRelief_Unite_A_01.pack.zs" or "FldObj_RockZoraRelief_Base_A_01.pack.zs" or "Npc_Zora003_Venom.pack.zs")
+                {
+                    var meshList=window.Viewport.Model!.Meshes;
+                    if (sludge)
+                    {
+                        for (int i = 0; i < meshList.Count; i++)
+                            window.Viewport.SetMeshVisible(i, meshList[i].Material.Totk?.Integers.GetValueOrDefault("totkSludge") == 1);
+                        first = await Capture("sludge-only.png");
+                    }
+                    int red = 0, visible = 0;
+                    for (int i=0;i<meshList.Count;i++) window.Viewport.SetMeshVisible(i,false);
+                    var background = await Capture("actor-hidden.png");
+                    for (int i=0;i<first.Length;i+=4)
+                    {
+                        if (first.AsSpan(i,4).SequenceEqual(background.AsSpan(i,4))) continue;
+                        visible++;
+                        if (sludge ? first[i]>200 && first[i]>2*first[i+1] && first[i]>2*first[i+2] :
+                            first[i]>100 && first[i]>1.5f*first[i+1] && first[i]>1.5f*first[i+2]) red++;
+                    }
+                    int minimum=actorFile.StartsWith("DgnObj_",StringComparison.Ordinal)? first.Length/4/24 : 1000;
+                    if (visible<minimum || red>visible*(actorFile=="Npc_Zora003_Venom.pack.zs" ? .06 : .01)) throw new Exception($"Missing geometry or excessive red: {red}/{visible} pixels.");
+                    Console.WriteLine($"PASS: {actorFile}: red coverage {red}/{visible}.");
+                    if (actorFile=="DgnObj_ZonauShrineEntrance_A_01.pack.zs")
+                    {
+                        for (int i=0;i<meshList.Count;i++) window.Viewport.SetMeshVisible(i,true);
+                        foreach (var side in new[]{CameraView.Front,CameraView.Back})
+                        {
+                            window.Viewport.SetView(side,false);
+                            var pixels=await Capture("shrine-"+side+".png");
+                            int yellow=0;
+                            for(int p=0;p<pixels.Length;p+=4)
+                                if(pixels[p]>235 && pixels[p+1]>235 && pixels[p+2]<195) yellow++;
+                            if (yellow>pixels.Length/4/200) throw new Exception($"Flat yellow doorway on {side}: {yellow} pixels.");
+                        }
+                        // The millimetre gap between the aura and stone is hardest to
+                        // preserve at large world coordinates with a perspective camera.
+                        window.Viewport.FlyNavigation = true;
+                        async Task<byte[]> Doorway(System.Numerics.Vector3 offset, string label)
+                        {
+                            var placed = new HKCLTool.VisualModelData();
+                            const float yaw = 1.28f;
+                            var placement = System.Numerics.Matrix4x4.CreateRotationY(yaw) * System.Numerics.Matrix4x4.CreateTranslation(offset);
+                            foreach (var mesh in meshList)
+                                PhysicsTool.Core.ShrineSceneAssets.AddMesh(placed,mesh,placement,mesh.Name);
+                            window.Viewport.SetModel(placed);
+                            window.Viewport.StartFlyAt(System.Numerics.Vector3.Transform(new System.Numerics.Vector3(1.1f,3.6f,2.5f),placement));
+                            window.Viewport.Orbit(-yaw-.16f,.14f);
+                            return await Capture("shrine-doorway-"+label+".png");
+                        }
+                        var reference = await Doorway(default,"local");
+                        var distant = await Doorway(new(3688.856f,293.528f,-635.509f),"world");
+                        int changed = Enumerable.Range(0, reference.Length/4).Count(i => Math.Abs(reference[i*4]-distant[i*4]) > 40);
+                        Console.WriteLine($"Doorway at world coordinates: {changed} large red-channel differences.");
+                        if (changed > reference.Length/4/10000) throw new Exception("Doorway changed at map coordinates.");
+                    }
+                    Result=0; Finish(null); return;
+                }
+                if (CheckScaffold)
+                {
+                    var meshes = window.Viewport.Model!.Meshes;
+                    for (int i = 0; i < meshes.Count; i++) window.Viewport.SetMeshVisible(i, false);
+                    var empty = await Capture("actor-hidden.png");
+                    foreach (var (material, cloth) in new[] { ("Mt_Wood_WoodRuinPiller_A", false), ("Mt_Cloth_BaseCampScaffold_A", true) })
+                    {
+                        for (int i = 0; i < meshes.Count; i++)
+                            window.Viewport.SetMeshVisible(i, meshes[i].Name.Contains(material, StringComparison.Ordinal));
+                        var pixels = await Capture(material + ".png");
+                        int visible = 0, red = 0;
+                        for (int p = 0; p < pixels.Length; p += 4)
+                        {
+                            if (pixels.AsSpan(p, 4).SequenceEqual(empty.AsSpan(p, 4))) continue;
+                            visible++;
+                            if (pixels[p] > 55 && pixels[p] > 1.7f * pixels[p + 1] && pixels[p] > 1.7f * pixels[p + 2]) red++;
+                        }
+                        if (visible < 100 || (cloth ? red < visible * .03 : red > visible * .04))
+                            throw new Exception($"{material}: unexpected red coverage ({red}/{visible}).");
+                        Console.WriteLine($"PASS: {material}: {red}/{visible} visible pixels are saturated red.");
+                    }
+                    Result = 0; Finish(null); return;
+                }
                 var lenses = window.Viewport.Model!.Meshes.Select((m, i) => (Mesh: m, Index: i))
                     .Where(p => p.Mesh.Name.Contains("__Mt_Lens") && p.Mesh.Material.Totk != null).ToArray();
                 if (lenses.Length > 0)

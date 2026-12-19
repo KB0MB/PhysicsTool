@@ -96,6 +96,10 @@ internal static class TotkCaveChecks
         var target = model.Meshes.Where(m => m.Name.StartsWith("cave:Cave_Lanayru_0045/", StringComparison.Ordinal)).ToArray();
         Require(target.Length > 0, "I-4 cave shell missing");
         Require(target.All(m => m.Texture != null), "Cave material palette was not loaded");
+        Require(target.All(m => m.Material.Cave is {} cave && cave.Textures.All(t => t != null) &&
+            cave.BlendAttributes.Length == m.Vertices.Length / 8 * 9), "Incomplete cave blend stream");
+        Require(target.Any(m => m.Material.Cave!.BlendAttributes.Where((_,i)=>i%9 is 4 or 5).Any(w=>w>0 && w<1)),
+            "I-4 material weights collapsed to one layer");
         var min = new Vector3(float.MaxValue); var max = new Vector3(float.MinValue);
         foreach (var mesh in target)
         {

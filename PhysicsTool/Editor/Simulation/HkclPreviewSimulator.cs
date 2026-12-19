@@ -13,15 +13,17 @@ public sealed partial class HkclPreviewSimulator
     private const float MaximumPreviewSpeed = 24.0f;
     private const float MaximumPreviewExcursion = 5.0f;
     private readonly Dictionary<int, SimParticle> _particles;
-    private readonly IReadOnlyList<ParticlePreviewLink> _links;
-    private readonly IReadOnlyList<ParticlePreviewLocalRange> _localRanges;
-    private readonly IReadOnlyList<ParticlePreviewBendStiffness> _bendStiffnessConstraints;
-    private readonly ILookup<int, ParticlePreviewLink> _linksBySet;
-    private readonly ILookup<int, ParticlePreviewLocalRange> _rangesBySet;
-    private readonly ILookup<int, ParticlePreviewBendStiffness> _bendsBySet;
-    private readonly IReadOnlyDictionary<int, ParticlePreviewConstraintSet> _constraintSets;
-    private readonly IReadOnlyList<int> _constraintExecution;
-    private readonly IReadOnlyList<ColliderPreviewShape> _colliders;
+    private readonly ParticlePreviewLocalRange[] _localRanges;
+    private readonly ConstraintBatch[] _constraintExecution;
+    private readonly ColliderPreviewShape[] _colliders;
+
+    // Per-simulator workspace. Bind shapes stay immutable and public snapshots
+    // never reference the scratch shapes overwritten at the next substep.
+    private readonly MovingCollider[] _movingColliders;
+    private readonly Dictionary<int, Matrix4x4> _frameInput = new();
+    private readonly Dictionary<int, (Vector3 Start, Vector3 End)>? _fixedInputs;
+    private readonly Dictionary<ParticlePreviewLocalRange, Vector3>? _rangeInputs;
+    private readonly float _constraintScale;
     private readonly bool _usePinchContacts;
     private readonly HashSet<int> _pinchParticles;
     private readonly Dictionary<int, ParticlePreviewColliderPinch> _colliderPinching;
@@ -86,20 +88,13 @@ public sealed partial class HkclPreviewSimulator
         _particles = source.Particles.ToDictionary(
             particle => particle.Index,
             particle => new SimParticle(particle));
-        _links = source.Links;
-        _localRanges = source.LocalRanges;
-        _bendStiffnessConstraints = source.BendStiffnessConstraints;
-        _linksBySet = _links.ToLookup(link => link.ConstraintSetIndex);
-        _rangesBySet = _localRanges.ToLookup(range => range.ConstraintSetIndex);
-        _bendsBySet = _bendStiffnessConstraints.ToLookup(bend => bend.ConstraintSetIndex);
-        _constraintSets = source.ConstraintSets.ToDictionary(set => set.Index);
-        _constraintExecution = source.ConstraintExecution.Count > 0
-            ? source.ConstraintExecution.ToArray()
-            : source.ConstraintSets.Select(set => set.Index).Append(-1).ToArray();
+        _localRanges = source.LocalRanges.ToArray();
+        _constraintExecution = BuildConstraintBatches(source);
         // The viewport animates its displayed collider objects in place. Keep
         // an immutable solver-side copy so those display updates cannot become
         // the next frame's collision bind pose.
         _colliders = source.Colliders.Select(CloneCollider).ToArray();
+        _movingColliders = _colliders.Select(shape => new MovingCollider(CloneCollider(shape), default)).ToArray();
         _virtualContacts = BuildVirtualContacts(source);
         _pinchParticles = new(source.PinchEnabledParticles);
         _colliderPinching = source.ColliderPinching.ToDictionary(value => value.CollisionBit);
@@ -159,6 +154,13 @@ public sealed partial class HkclPreviewSimulator
         _authoredSolveIterations = Math.Clamp(source.SimulationSolveIterations, 1, 32);
         _adaptConstraintStiffness = source.AdaptConstraintStiffness;
         _useNativeHkclInputSampling = source.UseNativeHkclInputSampling || UsesNativeBphcl;
+        if (_useNativeHkclInputSampling)
+        {
+            _fixedInputs = new();
+            _rangeInputs = new();
+        }
+        _constraintScale = _adaptConstraintStiffness && _authoredSubSteps > 1
+            ? MathF.Pow(_authoredSubSteps, -1.725f) : 1f;
         _transferMotionEnabled = source.TransferMotionEnabled;
         _transferMotionTransformIndex = source.TransferMotionTransformIndex;
         _transferTranslationMotion = source.TransferTranslationMotion;
@@ -317,30 +319,54 @@ public sealed partial class HkclPreviewSimulator
         RememberInputPose();
     }
 
-    private void SampleInputPose(IReadOnlyDictionary<int, Matrix4x4> target, float fraction)
+    internal void PrepareInputFrame(float step)
+    {
+        _frameInput.Clear();
+        foreach (var entry in _inputBoneDeltas) _frameInput.Add(entry.Key, entry.Value);
+        if (!_hasInputHistory) RememberInputPose();
+        PrepareColliderMotions(step);
+    }
+
+    internal void SampleSubstep(float fraction)
+    {
+        SampleInputPose(fraction);
+        SampleColliders(fraction);
+    }
+
+    // Diagnostics must not retain a reference to the next substep's scratch shape.
+    internal ColliderPreviewShape GetSubstepColliderSnapshot(int index) =>
+        CloneCollider(_movingColliders[index].Shape);
+
+    private void SampleInputPose(float fraction)
     {
         _inputBoneDeltas.Clear();
-        foreach (var index in target.Keys.Union(_previousInputBoneDeltas.Keys))
+        foreach (var (index, end) in _frameInput)
+            Interpolate(index, end);
+        // A bone dropped by this frame still needs to blend back to identity.
+        foreach (var index in _previousInputBoneDeltas.Keys)
+            if (!_frameInput.ContainsKey(index)) Interpolate(index, Matrix4x4.Identity);
+
+        void Interpolate(int index, Matrix4x4 end)
         {
             var start = _previousInputBoneDeltas.GetValueOrDefault(index, Matrix4x4.Identity);
-            var end = target.GetValueOrDefault(index, Matrix4x4.Identity);
-            if (fraction >= 1f) _inputBoneDeltas[index] = end;
-            else if (Matrix4x4.Decompose(start, out var s0, out var r0, out var t0) &&
-                     Matrix4x4.Decompose(end, out var s1, out var r1, out var t1))
-                _inputBoneDeltas[index] = Matrix4x4.CreateScale(Vector3.Lerp(s0, s1, fraction)) *
-                    Matrix4x4.CreateFromQuaternion(Quaternion.Slerp(r0, r1, fraction)) *
-                    Matrix4x4.CreateTranslation(Vector3.Lerp(t0, t1, fraction));
-            else _inputBoneDeltas[index] = end;
+            if (fraction < 1f && Matrix4x4.Decompose(start, out var s0, out var r0, out var t0) &&
+                Matrix4x4.Decompose(end, out var s1, out var r1, out var t1))
+            {
+                end = Matrix4x4.CreateScale(Vector3.Lerp(s0, s1, fraction)) *
+                      Matrix4x4.CreateFromQuaternion(Quaternion.Slerp(r0, r1, fraction)) *
+                      Matrix4x4.CreateTranslation(Vector3.Lerp(t0, t1, fraction));
+            }
+            _inputBoneDeltas[index] = end;
         }
     }
 
-    private Dictionary<ColliderPreviewShape, ColliderMotion> BuildColliderMotions(IReadOnlyDictionary<int, Matrix4x4> target, float dt)
+    private void PrepareColliderMotions(float dt)
     {
-        var result = new Dictionary<ColliderPreviewShape, ColliderMotion>();
-        foreach (var collider in _colliders)
+        for (int i = 0; i < _colliders.Length; i++)
         {
+            var collider = _colliders[i];
             var start = _previousInputBoneDeltas.GetValueOrDefault(collider.BoneIndex, Matrix4x4.Identity);
-            var end = target.GetValueOrDefault(collider.BoneIndex, Matrix4x4.Identity);
+            var end = _frameInput.GetValueOrDefault(collider.BoneIndex, Matrix4x4.Identity);
             var pivot = collider.TransformOrigin ?? (_restBonePoses.TryGetValue(collider.BoneIndex, out var bone) ? bone.Position : collider.Start);
             var startPivot = Vector3.Transform(pivot, start);
             var endPivot = Vector3.Transform(pivot, end);
@@ -354,9 +380,9 @@ public sealed partial class HkclPreviewSimulator
                 var sine = xyz.Length();
                 if (sine > 1e-8f) angular = xyz * (2f * MathF.Atan2(sine, rotation.W) / (sine * dt));
             }
-            result[collider] = new ColliderMotion(pivot, startPivot, endPivot, velocity, angular);
+            var motion = new ColliderMotion(pivot, startPivot, endPivot, velocity, angular);
+            _movingColliders[i] = new MovingCollider(_movingColliders[i].Shape, motion);
         }
-        return result;
     }
 
     public IReadOnlyDictionary<int, SimulatedBonePreviewPose> GetBonePoses()
@@ -1155,42 +1181,24 @@ public sealed partial class HkclPreviewSimulator
             ? _botwWind.Step(WindProfile, GetWindDirection(step) * Math.Max(0, WindSpeed), step, (float)_windRandom.NextDouble())
             : default;
         ApplyTransferMotion(step);
-        var frameInput = new Dictionary<int, Matrix4x4>(_inputBoneDeltas);
-        if (!_hasInputHistory) RememberInputPose();
-        var motions = BuildColliderMotions(frameInput, step);
+        PrepareInputFrame(step);
         SampleOotPinchReferences();
         SampleOotBonePlanes();
-        // BotW 0x7101e10dd0: fixed particles interpolate between evaluated
-        // world positions. Reference buffers remain at the frame input pose.
-        var fixedInputs = _useNativeHkclInputSampling
-            ? _particles.Values.Where(p => p.Fixed).ToDictionary(p => p.Index,
-                p => (Start: p.Position, End: GetParticleReferencePosition(p))) : null;
-        var rangeInputs = _useNativeHkclInputSampling
-            ? _localRanges.Where(r => _particles.ContainsKey(r.ParticleIndex)).Distinct()
-                .ToDictionary(r => r, r => GetLocalRangeReferencePosition(r, _particles[r.ParticleIndex])) : null;
+        CaptureReferencePositions();
 
         for (var subStepIndex = 0; subStepIndex < subSteps; subStepIndex++)
         {
             _subStepIndex = subStepIndex;
-            SampleInputPose(frameInput, (subStepIndex + 1f) / subSteps);
-            var colliders = _colliders.Select(source => new MovingCollider(
-                GetSubstepCollider(source, motions[source], (subStepIndex + 1f) / subSteps), motions[source])).ToArray();
+            float fraction = (subStepIndex + 1f) / subSteps;
+            SampleSubstep(fraction);
             var windDirection = WindProfile == null ? GetWindDirection(subStep) : Vector3.Zero;
             var gust = 1.0f + MathF.Sin(_windTime * 1.8f) * Math.Clamp(WindGustiness, 0.0f, 1.0f);
             var wind = WindEnabled && WindProfile == null ? windDirection * Math.Max(0.0f, WindSpeed) * gust : Vector3.Zero;
-            Integrate(subStep, wind, fixedInputs, (subStepIndex + 1f) / subSteps);
+            Integrate(subStep, wind, _fixedInputs, fraction);
             for (var iteration = 0; iteration < constraintIterations; iteration++)
             {
-                foreach (var executionEntry in _constraintExecution)
-                {
-                    if (executionEntry < 0)
-                    {
-                        ResolveAllCollisions(colliders, subStep);
-                        continue;
-                    }
-
-                    SolveConstraintSet(executionEntry, rangeInputs);
-                }
+                foreach (var batch in _constraintExecution)
+                    SolveConstraintSet(batch, subStep);
             }
 
             if (_ootRecoveryEnabled)
@@ -1199,38 +1207,82 @@ public sealed partial class HkclPreviewSimulator
                 StabilizeParticle(particle);
         }
         _inputBoneDeltas.Clear();
-        foreach (var entry in frameInput) _inputBoneDeltas.Add(entry.Key, entry.Value);
+        foreach (var entry in _frameInput) _inputBoneDeltas.Add(entry.Key, entry.Value);
         // Native normals are refreshed after the frame's final substep.
         UpdateOotContactNormals();
         RememberInputPose();
         _particleForces.Clear();
     }
 
-    private void SolveConstraintSet(int constraintSetIndex,
-        IReadOnlyDictionary<ParticlePreviewLocalRange, Vector3>? rangeInputs)
+    private void CaptureReferencePositions()
     {
-        if (SolveOotShapeConstraint(constraintSetIndex)) return;
-        var kind = _constraintSets.TryGetValue(constraintSetIndex, out var set)
-            ? set.Kind
-            : string.Empty;
-        if (kind.Contains("Transition", StringComparison.Ordinal))
-            return;
-        if (kind.Contains("LocalRange", StringComparison.Ordinal))
-        {
-            SolveLocalRanges(constraintSetIndex, rangeInputs);
-            return;
-        }
-        if (kind.Contains("BendStiffness", StringComparison.Ordinal))
-        {
-            SolveBendStiffness(constraintSetIndex);
-            return;
-        }
+        if (_fixedInputs == null || _rangeInputs == null) return;
+        // Fixed anchors interpolate between world poses; local ranges use the
+        // frame input, not the interpolated pose of an individual substep.
+        _fixedInputs.Clear();
+        foreach (var particle in _particles.Values)
+            if (particle.Fixed)
+                _fixedInputs.Add(particle.Index, (particle.Position, GetParticleReferencePosition(particle)));
 
-        foreach (var link in _linksBySet[constraintSetIndex])
-            SolveLink(link, kind);
+        _rangeInputs.Clear();
+        foreach (var range in _localRanges)
+            if (_particles.TryGetValue(range.ParticleIndex, out var particle))
+                _rangeInputs[range] = GetLocalRangeReferencePosition(range, particle);
     }
 
-    private void ResolveAllCollisions(IReadOnlyList<MovingCollider> colliders, float dt)
+    private enum ConstraintKind { Collision, Transition, LocalRange, BendStiffness, Standard, Bend, Compressible, Stretch, Other }
+
+    private sealed record ConstraintBatch(int Index, ConstraintKind Kind, ParticlePreviewLink[] Links,
+        ParticlePreviewLocalRange[] Ranges, ParticlePreviewBendStiffness[] Bends);
+
+    private static ConstraintBatch[] BuildConstraintBatches(ParticlePreviewData source)
+    {
+        var links = source.Links.ToLookup(link => link.ConstraintSetIndex);
+        var ranges = source.LocalRanges.ToLookup(range => range.ConstraintSetIndex);
+        var bends = source.BendStiffnessConstraints.ToLookup(bend => bend.ConstraintSetIndex);
+        var sets = source.ConstraintSets.ToDictionary(set => set.Index, set => Classify(set.Kind));
+        IEnumerable<int> order = source.ConstraintExecution.Count > 0
+            ? source.ConstraintExecution : source.ConstraintSets.Select(set => set.Index).Append(-1);
+
+        // Preserve repeated execution entries and authored order within each set.
+        var batches = order.Distinct().ToDictionary(index => index, index => new ConstraintBatch(index,
+            index < 0 ? ConstraintKind.Collision : sets.GetValueOrDefault(index, ConstraintKind.Other),
+            links[index].ToArray(), ranges[index].ToArray(), bends[index].ToArray()));
+        return order.Select(index => batches[index]).ToArray();
+
+        static ConstraintKind Classify(string name)
+        {
+            if (name.Contains("Transition", StringComparison.Ordinal)) return ConstraintKind.Transition;
+            if (name.Contains("LocalRange", StringComparison.Ordinal)) return ConstraintKind.LocalRange;
+            if (name.Contains("BendStiffness", StringComparison.Ordinal)) return ConstraintKind.BendStiffness;
+            if (name.Contains("CompressibleLink", StringComparison.Ordinal)) return ConstraintKind.Compressible;
+            if (name.Contains("StretchLink", StringComparison.Ordinal)) return ConstraintKind.Stretch;
+            if (name.Contains("BendLink", StringComparison.Ordinal)) return ConstraintKind.Bend;
+            if (name.Contains("StandardLink", StringComparison.Ordinal)) return ConstraintKind.Standard;
+            return ConstraintKind.Other;
+        }
+    }
+
+    private void SolveConstraintSet(ConstraintBatch batch, float dt)
+    {
+        if (batch.Kind == ConstraintKind.Collision)
+        {
+            ResolveAllCollisions(_movingColliders, dt);
+            return;
+        }
+        if (SolveOotShapeConstraint(batch.Index)) return;
+        switch (batch.Kind)
+        {
+            case ConstraintKind.Transition: return;
+            case ConstraintKind.LocalRange: SolveLocalRanges(batch.Ranges, _rangeInputs); return;
+            case ConstraintKind.BendStiffness: SolveBendStiffness(batch.Bends); return;
+            default:
+                foreach (var link in batch.Links) SolveLink(link, batch.Kind);
+                break;
+        }
+    }
+
+    private void ResolveAllCollisions(MovingCollider[] colliders, float dt)
     {
         if (_profile == ClothSolverProfile.OotExperimental)
         {
@@ -1329,7 +1381,7 @@ public sealed partial class HkclPreviewSimulator
         }
     }
 
-    private void SolveLink(ParticlePreviewLink link, string constraintKind)
+    private void SolveLink(ParticlePreviewLink link, ConstraintKind kind)
     {
         if (!_particles.TryGetValue(link.ParticleA, out var a) || !_particles.TryGetValue(link.ParticleB, out var b))
             return;
@@ -1341,7 +1393,7 @@ public sealed partial class HkclPreviewSimulator
 
         var target = link.RestLength;
         var strength = link.Stiffness ?? 1.0f;
-        if (constraintKind.Contains("CompressibleLink", StringComparison.Ordinal))
+        if (kind == ConstraintKind.Compressible)
         {
             // TotK 71003dd6c0: a free interval, then the same mass-scaled
             // endpoint correction as StandardLink. Compression wins if limits overlap.
@@ -1350,9 +1402,9 @@ public sealed partial class HkclPreviewSimulator
             else if (!target.HasValue || length <= target.Value)
                 return;
         }
-        if (constraintKind.Contains("StretchLink", StringComparison.Ordinal) && target.HasValue && length <= target.Value)
+        if (kind == ConstraintKind.Stretch && target.HasValue && length <= target.Value)
             return;
-        if (constraintKind.Contains("BendLink", StringComparison.Ordinal))
+        if (kind == ConstraintKind.Bend)
         {
             if (link.BendMinLength.HasValue && length < link.BendMinLength.Value)
             {
@@ -1376,10 +1428,10 @@ public sealed partial class HkclPreviewSimulator
         var correction = offset / length * (length - target.Value);
         var weightA = a.EffectiveInverseMass;
         var weightB = b.EffectiveInverseMass;
-        var adaptation = GetConstraintScale(constraintKind);
+        var adaptation = _constraintScale;
 
         // Native StretchLink is directed: A is the anchor and only B moves.
-        if (constraintKind.Contains("StretchLink", StringComparison.Ordinal))
+        if (kind == ConstraintKind.Stretch)
         {
             if (!b.Fixed) ApplyConstraintCorrection(b, -correction * (strength * adaptation));
             return;
@@ -1391,11 +1443,7 @@ public sealed partial class HkclPreviewSimulator
         // Applying inverse mass a second time through a normalized pair weight
         // makes large cloths far too soft and also incorrectly clips valid
         // coefficients above one.
-        var usesMassScaledCoefficient =
-            constraintKind.Contains("StandardLink", StringComparison.Ordinal) ||
-            constraintKind.Contains("CompressibleLink", StringComparison.Ordinal) ||
-            constraintKind.Contains("BendLink", StringComparison.Ordinal);
-        if (usesMassScaledCoefficient)
+        if (kind is ConstraintKind.Standard or ConstraintKind.Compressible or ConstraintKind.Bend)
         {
             var coefficient = Math.Max(0.0f, strength);
             if (weightA > 0.0f)
@@ -1422,10 +1470,10 @@ public sealed partial class HkclPreviewSimulator
             ApplyConstraintCorrection(b, -correction * (weightB / weightTotal));
     }
 
-    private void SolveLocalRanges(int constraintSetIndex,
+    private void SolveLocalRanges(ParticlePreviewLocalRange[] ranges,
         IReadOnlyDictionary<ParticlePreviewLocalRange, Vector3>? rangeInputs)
     {
-        foreach (var range in _rangesBySet[constraintSetIndex])
+        foreach (var range in ranges)
         {
             if (!_particles.TryGetValue(range.ParticleIndex, out var particle) || particle.Fixed)
                 continue;
@@ -1439,7 +1487,7 @@ public sealed partial class HkclPreviewSimulator
                 continue;
 
             var correction = (referencePosition + offset * (maximumDistance / distance) - particle.Position) *
-                (range.Stiffness * GetConstraintScale("LocalRange"));
+                (range.Stiffness * LocalRangeScale);
             ApplyConstraintCorrection(particle, correction);
             // Native adaptive local-range projection preserves velocity.
             if (_adaptConstraintStiffness && _authoredSubSteps > 1)
@@ -1447,9 +1495,9 @@ public sealed partial class HkclPreviewSimulator
         }
     }
 
-    private void SolveBendStiffness(int constraintSetIndex)
+    private void SolveBendStiffness(ParticlePreviewBendStiffness[] bends)
     {
-        foreach (var bend in _bendsBySet[constraintSetIndex])
+        foreach (var bend in bends)
         {
             if (!_particles.TryGetValue(bend.ParticleA, out var a) ||
                 !_particles.TryGetValue(bend.ParticleB, out var b) ||
@@ -1485,7 +1533,7 @@ public sealed partial class HkclPreviewSimulator
             if (!IsFinite(error) || error.LengthSquared() <= 0.000000000001f)
                 continue;
 
-            var coefficient = bend.BendStiffness * GetConstraintScale("BendStiffness");
+            var coefficient = bend.BendStiffness * _constraintScale;
             if (!float.IsFinite(coefficient) || coefficient == 0.0f)
                 continue;
 
@@ -1550,8 +1598,9 @@ public sealed partial class HkclPreviewSimulator
         var blendedRotation = Quaternion.Slerp(Quaternion.Identity, rotation, rotationBlend);
         var blendedTranslation = translationDelta * translationBlend;
 
-        foreach (var particle in _particles.Values.Where(value => !value.Fixed))
+        foreach (var particle in _particles.Values)
         {
+            if (particle.Fixed) continue;
             particle.Position = previousPivot +
                 Vector3.Transform(particle.Position - previousPivot, blendedRotation) +
                 blendedTranslation;
@@ -1593,14 +1642,8 @@ public sealed partial class HkclPreviewSimulator
         return totalWeight > 0.000001f ? position / totalWeight : particle.RestPosition;
     }
 
-    private float GetConstraintScale(string kind)
-    {
-        if (!_adaptConstraintStiffness || _authoredSubSteps == 1) return 1f;
-        // BotW 7101db3d68, with runtime time/stiffness scales at their defaults.
-        if (kind.Contains("LocalRange", StringComparison.Ordinal))
-            return _subStepIndex == _authoredSubSteps - 1 ? 1f : 0f;
-        return MathF.Pow(_authoredSubSteps, -1.725f);
-    }
+    // Adaptive local ranges project only on the final substep.
+    private float LocalRangeScale => !_adaptConstraintStiffness || _subStepIndex == _authoredSubSteps - 1 ? 1f : 0f;
 
     private Vector3 GetParticleReferencePosition(SimParticle particle)
     {
@@ -1645,42 +1688,44 @@ public sealed partial class HkclPreviewSimulator
         };
     }
 
-    private ColliderPreviewShape GetSubstepCollider(ColliderPreviewShape source, ColliderMotion motion, float fraction)
+    private void SampleColliders(float fraction)
     {
-        var animated = GetAnimatedCollider(source);
-        if (animated.TransformOrigin is not { } origin) return animated;
-        // Native 0x7101da3570 measures velocity at the collider origin; the
-        // simulate loop translates that origin linearly, not around the bone.
-        var pivot = Vector3.Lerp(motion.StartPivot, motion.EndPivot, fraction);
-        var sampled = CloneCollider(animated);
-        sampled.Start += pivot - origin;
-        sampled.End += pivot - origin;
-        sampled.TransformOrigin = pivot;
-        return sampled;
+        for (int i = 0; i < _colliders.Length; i++)
+        {
+            var (shape, motion) = _movingColliders[i];
+            var source = _colliders[i];
+            TransformCollider(source, shape);
+
+            // Native motion translates the collider origin linearly, not around the bone.
+            if (shape.TransformOrigin is not { } origin) continue;
+            var pivot = Vector3.Lerp(motion.StartPivot, motion.EndPivot, fraction);
+            shape.Start += pivot - origin;
+            shape.End += pivot - origin;
+            shape.TransformOrigin = pivot;
+        }
     }
 
     private ColliderPreviewShape GetAnimatedCollider(ColliderPreviewShape source)
     {
-        if (!_inputBoneDeltas.TryGetValue(source.BoneIndex, out var delta))
-            return source;
+        var snapshot = CloneCollider(source);
+        TransformCollider(source, snapshot);
+        return snapshot;
+    }
 
-        return new ColliderPreviewShape
+    private void TransformCollider(ColliderPreviewShape source, ColliderPreviewShape target)
+    {
+        if (!_inputBoneDeltas.TryGetValue(source.BoneIndex, out var delta))
         {
-            Index = source.Index,
-            CollisionBit = source.CollisionBit,
-            Name = source.Name,
-            VirtualCollisionEnabled = source.VirtualCollisionEnabled,
-            BoneIndex = source.BoneIndex,
-            Start = Vector3.Transform(source.Start, delta),
-            TransformOrigin = source.TransformOrigin is { } origin ? Vector3.Transform(origin, delta) : null,
-            End = Vector3.Transform(source.End, delta),
-            Radius = source.Radius,
-            EndRadius = source.EndRadius,
-            PlaneNormal = NormalizeOrFallback(
-                Vector3.TransformNormal(source.PlaneNormal, delta),
-                source.PlaneNormal),
-            Kind = source.Kind
-        };
+            target.Start = source.Start;
+            target.End = source.End;
+            target.TransformOrigin = source.TransformOrigin;
+            target.PlaneNormal = source.PlaneNormal;
+            return;
+        }
+        target.Start = Vector3.Transform(source.Start, delta);
+        target.End = Vector3.Transform(source.End, delta);
+        target.TransformOrigin = source.TransformOrigin is { } origin ? Vector3.Transform(origin, delta) : null;
+        target.PlaneNormal = NormalizeOrFallback(Vector3.TransformNormal(source.PlaneNormal, delta), source.PlaneNormal);
     }
 
     private static ColliderPreviewShape CloneCollider(ColliderPreviewShape source) => new()
@@ -1732,7 +1777,7 @@ public sealed partial class HkclPreviewSimulator
         float.IsFinite(value.M31) && float.IsFinite(value.M32) && float.IsFinite(value.M33) && float.IsFinite(value.M34) &&
         float.IsFinite(value.M41) && float.IsFinite(value.M42) && float.IsFinite(value.M43) && float.IsFinite(value.M44);
 
-    private void ResolveCollisions(SimParticle particle, IReadOnlyList<MovingCollider> colliders, float dt)
+    private void ResolveCollisions(SimParticle particle, MovingCollider[] colliders, float dt)
     {
         if (particle.Fixed) return;
         if (!_usePinchContacts)

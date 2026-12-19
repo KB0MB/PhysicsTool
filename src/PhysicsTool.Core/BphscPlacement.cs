@@ -17,10 +17,50 @@ internal sealed partial class BphscDocument
         return result;
     }
 
-    private void TransformActorsInPlace(IReadOnlyDictionary<ulong, Matrix4x4> moves)
+    internal ulong WaterOwner(BphscWater water) => U64(water.Offset + 56);
+    internal ulong OtherWaterId(BphscWater water) => U64(water.Offset + 64);
+
+    private void TransformWater(IReadOnlyDictionary<ulong,Matrix4x4> moves)
+    {
+        foreach (var water in Water)
+        {
+            ulong id = WaterOwner(water);
+            if (id == 0 || !moves.TryGetValue(id, out var delta) || delta == Matrix4x4.Identity) continue;
+            if (water.BodyIndex != 0) throw new NotSupportedException("Water belongs to a moving body.");
+            var position = Vector3.Transform(water.Position, delta);
+            ShrineTransform.Finite(position);
+            PutVector(water.Offset + 36, position);
+            if (!ShrineTransform.SameLinear(delta, Matrix4x4.Identity))
+            {
+                var orientation = Matrix4x4.CreateRotationX(water.Rotation.X) * Matrix4x4.CreateRotationY(water.Rotation.Y)
+                    * Matrix4x4.CreateRotationZ(water.Rotation.Z);
+                var next = ShrineTransform.FromMatrix(orientation * delta);
+                // Cylinders and falls carry extra shape parameters beyond the common dimensions.
+                if (water.Kind != "Box" && Vector3.DistanceSquared(next.Scale, Vector3.One) > 1e-10f)
+                    throw new NotSupportedException("Cylinder and waterfall volumes can be moved and rotated but not resized.");
+                PutVector(water.Offset + 24, next.Rotation);
+                if (water.Kind == "Box")
+                {
+                    var size = water.Size * next.Scale;
+                    ShrineTransform.Finite(size);
+                    PutVector(water.Offset + 12, size);
+                }
+            }
+        }
+    }
+
+    internal BphscDocument TransformFieldActors(IReadOnlyDictionary<ulong, Matrix4x4> moves)
+    {
+        var result = ParseField(_bytes);
+        result.TransformWater(moves);
+        result.TransformActorsInPlace(moves, field: true);
+        return result.Water.Count == 0 ? result : ParseField(result._bytes);
+    }
+
+    private void TransformActorsInPlace(IReadOnlyDictionary<ulong, Matrix4x4> moves, bool field = false)
     {
         if (moves.Count == 0) return;
-        if (ExternalMeshCount != 0 || Water.Count != 0)
+        if (!field && (ExternalMeshCount != 0 || Water.Count != 0))
             throw new NotSupportedException("This compound contains external meshes or water. Placement collision rebuilding is not supported for that layout yet.");
         var entries = BodyEntries().ToArray();
         var changes = new Dictionary<int, Dictionary<int, Matrix4x4>>();
@@ -45,6 +85,23 @@ internal sealed partial class BphscDocument
                 int slot = slots[0], instance = U16(at + 10);
                 if (!changes.TryGetValue(slot, out var instances)) changes[slot] = instances = new();
                 if (!instances.TryAdd(instance, delta)) throw new InvalidDataException("Shared collision instance has more than one moved owner.");
+            }
+        }
+        if (field)
+        {
+            // A second, stationary owner must not have its geometry moved underneath it.
+            foreach (var link in ActorLinks)
+            {
+                if (moves.ContainsKey(link.Hash) || link.FirstInstance == uint.MaxValue) continue;
+                if (link.EndInstance < link.FirstInstance || link.EndInstance >= U32(_image + 0x4014))
+                    throw new InvalidDataException("Invalid field collision-instance range.");
+                for (uint i = link.FirstInstance; i <= link.EndInstance; i++)
+                {
+                    int at = checked(I32(28) + (int)i * 20);
+                    foreach (var (slot, instances) in changes)
+                        if (_bytes[entries[slot]+2] == link.BodyIndex && _bytes[entries[slot]+3] == _bytes[at+5] && instances.ContainsKey(U16(at+10)))
+                            throw new NotSupportedException("Collision is shared with a stationary actor.");
+                }
             }
         }
         foreach (var (slot, instances) in changes) TransformCompound(slot, instances);

@@ -41,11 +41,17 @@ internal sealed class TotkNativeGpuChecks : Application
             try
             {
                 Directory.CreateDirectory(Output);
-                foreach (string actor in new[] { "Player", "Armor_001_Upper", "Weapon_Sword_070", "Weapon_Shield_030", "Enemy_Bokoblin_Junior" })
+                foreach (string actor in new[] { "Player", "Armor_001_Upper", "Weapon_Sword_070", "Weapon_Shield_030", "Enemy_Bokoblin_Junior", "Npc_Zora_Prince_Sage", "Npc_ZoraFencer" })
                 {
                     await window.LoadActorPathAsync(Path.Combine(Root, "Pack", "Actor", actor + ".pack.zs"), [Root]);
                     var model = window.Viewport.Model ?? throw new Exception(actor + " has no model");
                     var materials = model.Meshes.Select(m => m.Material.Totk).Where(m => m != null).Distinct().ToArray();
+                    if(actor.StartsWith("Npc_Zora",StringComparison.Ordinal))
+                    {
+                        var eyes=materials.Where(m=>m!.Options.GetValueOrDefault("o_material_behave")==104).ToArray();
+                        if(eyes.Length==0 || eyes.Any(m=>m!.Integers["totkEyeShadowMono"]!=1 || m.Textures[m.Integers["totkEyeShadowSource"]]?.IsSingleChannel!=true))
+                            throw new Exception(actor+": eyelid masks not bound as scalar coverage");
+                    }
                     File.WriteAllText(Path.Combine(Output, actor + "-materials.json"), System.Text.Json.JsonSerializer.Serialize(model.Meshes.Select(m => new {
                         m.Name, Options = m.Material.Totk?.Options, Parameters = m.Material.Totk?.Parameters,
                         Textures = m.Material.Totk?.Textures.Select(t => t == null ? null : new { t.Name, t.IsSrgb, t.IsSingleChannel })
@@ -57,12 +63,15 @@ internal sealed class TotkNativeGpuChecks : Application
                     if (actor.StartsWith("Weapon_Sword_", StringComparison.Ordinal))
                     { window.Viewport.Orbit(.65f, 1.1f); window.Viewport.FrameModel(); }
                     await Capture(actor + ".png");
-                    if (actor == "Player")
+                    if (actor == "Player" || actor.StartsWith("Npc_Zora",StringComparison.Ordinal))
                     {
                         window.Viewport.Orbit(.6f, .1f); await Capture(actor + "-angle.png");
-                        var face = model.Meshes.First(m => m.Name.StartsWith("Face__", StringComparison.Ordinal));
-                        var points = Enumerable.Range(0, face.Vertices.Length / 8).Select(i => new Vector3(face.Vertices[i*8], face.Vertices[i*8+1], face.Vertices[i*8+2])).ToArray();
-                        window.Viewport.ModelSelectionBounds = (points.Aggregate(Vector3.Min), points.Aggregate(Vector3.Max));
+                        var faces = model.Meshes.Where(m=>actor=="Player" ? m.Name.StartsWith("Face__",StringComparison.Ordinal) : m.Name.Contains("Eyeball",StringComparison.Ordinal));
+                        var points = faces.SelectMany(face=>Enumerable.Range(0, face.Vertices.Length / 8).Select(i => new Vector3(face.Vertices[i*8], face.Vertices[i*8+1], face.Vertices[i*8+2]))).ToArray();
+                        var min=points.Aggregate(Vector3.Min); var max=points.Aggregate(Vector3.Max);
+                        var pad=actor=="Player" ? Vector3.Zero : new Vector3(Vector3.Distance(min,max)*.55f);
+                        if(actor!="Player") window.Viewport.SetView(CameraView.Front,false);
+                        window.Viewport.ModelSelectionBounds = (min-pad,max+pad);
                         window.Viewport.FrameSelected(); await Task.Delay(400); await Capture(actor + "-face.png");
                     }
                     Console.WriteLine("PASS GPU: " + actor);

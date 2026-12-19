@@ -11,7 +11,7 @@ internal sealed partial class ShrineSceneView
 {
     private void ShowController(int index)
     {
-        _search.Text = ""; _groundOnly.IsChecked = false;
+        _search.Text = "";
         SetSelection([index]);
         if (_actors.SelectedItem != null) _actors.ScrollIntoView(_actors.SelectedItem);
     }
@@ -34,7 +34,7 @@ internal sealed partial class ShrineSceneView
         }
         var selectMembers = Command("Select members", () =>
         {
-            _search.Text = ""; _groundOnly.IsChecked = false;
+            _search.Text = "";
             SetSelection(group.Members.Where(i => i != actor.Index)); return Task.CompletedTask;
         });
         selectMembers.IsEnabled = group.Members.Count > 1; memberPanel.Children.Add(selectMembers);
@@ -84,7 +84,8 @@ internal sealed partial class ShrineSceneView
         var rotation = Fields(_details, "GroundRotation", "Rotation (radians)", [actor.Rotation.X, actor.Rotation.Y, actor.Rotation.Z], "Orients the controller's local axes. Travel and turning use those axes.");
         var moveMembers = new CheckBox { Name = "GroundMoveMembers", Content = "Move members with pivot", IsChecked = group.MoveRestriction == null,
             IsEnabled = group.MoveRestriction == null };
-        ToolTip.SetTip(moveMembers, group.MoveRestriction ?? "Checked: reposition the whole platform. Unchecked: change the pivot while keeping models and collision in their current world positions.");
+        ToolTip.SetTip(moveMembers, group.MoveRestriction ??
+            "Checked: reposition the whole platform. Unchecked: change the pivot while keeping models and collision in their current world positions.");
         ToolTip.SetShowOnDisabled(moveMembers, true); _details.Children.Add(moveMembers);
         if (group.MoveRestriction != null && group.Restriction == null) Label(group.MoveRestriction);
         var pivot = Command("Apply pivot", () =>
@@ -95,6 +96,7 @@ internal sealed partial class ShrineSceneView
             RefreshEdit(); _status.Text = "GroundControl pivot and collision frame updated."; return Task.CompletedTask;
         });
         pivot.Name = "GroundPivotApply"; pivot.IsEnabled = group.Restriction == null; _details.Children.Add(pivot);
+        if (!_editing.UpdatesCompound) return;
 
         var identity = new StackPanel { Spacing = 8 };
         identity.Children.Add(new TextBlock { Text = "GroupID" });

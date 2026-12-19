@@ -1,6 +1,4 @@
 using System.Numerics;
-using System.Runtime.CompilerServices;
-using System.Text.RegularExpressions;
 using HKCLTool;
 using Silk.NET.OpenGL;
 
@@ -8,20 +6,11 @@ namespace PhysicsTool.Desktop.Rendering;
 
 internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
 {
-    private sealed record ProgramState(uint Id, Dictionary<string, int> Locations, List<(string Name, int Unit, TextureTarget Target, uint Texture)> Globals, IReadOnlyList<BotwShaderSource.Field> Fields)
-    {
-        internal BotwPreviewMaterial? Material;
-        internal int ParametersHash;
-        internal long ScenePass;
-        internal long LastUsed;
-    }
-    private sealed class MaterialVariant { internal int Hash; internal string? Lit, Emissive; }
-    private readonly ConditionalWeakTable<BotwPreviewMaterial, MaterialVariant> _variants = new();
-    private readonly Dictionary<string, ProgramState> _programs = new(StringComparer.Ordinal);
+    private NativePrograms<BotwPreviewMaterial>? _cache;
+    private NativePrograms<BotwPreviewMaterial> Programs => _cache ??= new(gl, BotwShaderSource.Defines, Create);
     private readonly Dictionary<(string Type, uint Color), uint> _fallbacks = new();
-    private ProgramState? _program;
+    private NativeMaterialState? _program;
     private long _scenePass = 1;
-    private long _programUse;
     internal void BeginPass() => _scenePass++;
     internal void Selection(bool selected) => Scalar("ptSelected", selected ? 1 : 0);
     internal float EmissionIntensity { get; set; } = 1;
@@ -34,67 +23,26 @@ internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
         if (_diagnostics && gl.GetError() is var error && error != GLEnum.NoError)
             throw new InvalidOperationException("BotW GL " + phase + ": " + error);
     }
-    internal int CompiledVariants => _programs.Count;
-    internal void ReleaseMaterials()
-    {
-        foreach (var p in _programs.Values) p.Material = null;
-        _variants.Clear();
-        // Keep all active section variants resident; trim only between sections.
-        foreach (var key in _programs.OrderByDescending(p=>p.Value.LastUsed).Skip(256).Select(p=>p.Key).ToArray())
-        { gl.DeleteProgram(_programs[key].Id); _programs.Remove(key); }
-    }
+    internal int CompiledVariants => _cache?.Count ?? 0;
+    internal void ReleaseMaterials() { _program = null; _cache?.ReleaseMaterials(); }
 
-    internal void Bind(BotwPreviewMaterial material, uint[] textures, Matrix4x4 camera, Vector3 direction,
+    internal uint Bind(uint currentProgram, BotwPreviewMaterial material, uint[] textures, Matrix4x4 camera, Vector3 direction,
         Vector3 center, float radius, Vector3 keyLight, int width, int height, bool emission, float directIntensity = 1, float ambientIntensity = 1, float brightness = 1, BotwLightingEnvironment? environment = null, IconShadowMap? shadow = null,
         BotwMapSky? fieldSky = null, uint terrainAlbedo = 0, Matrix4x4? actualView = null, uint terrainDetail = 0, SceneRenderTarget? scene = null, float time = 0, Matrix4x4? actualProjection = null)
     {
-        var hash = new HashCode();
-        hash.Add(fieldSky != null); hash.Add(material.TerrainRock);
-        foreach (var option in material.Options) { hash.Add(option.Key, StringComparer.Ordinal); hash.Add(option.Value); }
-        int optionHash = hash.ToHashCode();
-        var variant = _variants.GetOrCreateValue(material);
-        if (variant.Hash != optionHash) { variant.Hash = optionHash; variant.Lit = variant.Emissive = null; }
-        string defines = emission ? variant.Emissive ??= BotwShaderSource.Defines(material, true, fieldSky != null)
-            : variant.Lit ??= BotwShaderSource.Defines(material, false, fieldSky != null);
-        if (!_programs.TryGetValue(defines, out var program))
-        {
-            // Bound GPU memory while browsing many unrelated actors in one session.
-            if (_programs.Count >= 256 && fieldSky == null)
-            {
-                var oldest = _programs.MinBy(p => p.Value.LastUsed);
-                gl.DeleteProgram(oldest.Value.Id); _programs.Remove(oldest.Key);
-            }
-            _programs.Add(defines, program = Create(defines));
-        }
-        program.LastUsed = ++_programUse;
+        var program = Programs.Resolve(material, material.Options, emission, fieldSky != null);
+        bool consecutive = currentProgram == program.Id && ReferenceEquals(_program, program);
         _program = program;
-        Check("program creation");
-        gl.UseProgram(program.Id);
+        if (!consecutive) gl.UseProgram(program.Id);
+        program.Bind(gl, 6, material.Parameters);
+        Check("material uniforms");
         Scalar("ptOverlaySeparation", fieldSky!=null && material.IsSeal ? .002f : 0);
         // Refraction is carried through the native emission graph, but is not a light source.
         Scalar("ptEmissionIntensity", material.Options.GetValueOrDefault("gsys_enable_color_buffer") != 0 ? 1 : EmissionIntensity);
-        hash = new HashCode();
-        foreach (var parameter in material.Parameters) { hash.Add(parameter.Key, StringComparer.Ordinal); foreach (float value in parameter.Value) hash.Add(value); }
-        int parameterHash = hash.ToHashCode();
-        if (!ReferenceEquals(program.Material, material) || program.ParametersHash != parameterHash)
-        {
-            foreach (var f in program.Fields)
-            {
-                if (!f.Name.StartsWith("mat.", StringComparison.Ordinal)) continue;
-                float[] values = f.Default;
-                if (material.Parameters.TryGetValue(f.Name[4..], out var authored)) values = BotwShaderSource.ParameterValues(f, authored);
-                Set(f.Name, f.Type, values);
-                Check(f.Name);
-            }
-            program.Material = material; program.ParametersHash = parameterHash;
-        }
         environment ??= fieldSky!=null ? BotwMapSky.Lighting : BotwLightingEnvironment.Preview;
         fieldSky?.SetRoomBounce(environment.RoomBounce);
         if (program.ScenePass != _scenePass)
         {
-            // Scene constants are shared by every material using this program in a draw pass.
-            foreach (var f in program.Fields)
-                if (!f.Name.StartsWith("mat.", StringComparison.Ordinal)) Set(f.Name, f.Type, f.Default);
             Scalar("ptBrightness", brightness);
             Scalar("ptSceneExposure", brightness);
             // Preserve the editor's exact clip transform while supplying view-space lighting.
@@ -147,8 +95,9 @@ internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
             Vector("env.cHemiSkyColor", sky.X, sky.Y, sky.Z, 1);
             Vector("env.cHemiGroundColor", ground.X, ground.Y, ground.Z, 1);
             Vector("sceneMat.uking_dynamic_toon_light_adjust_for_demo", 1, 1, 1, 1);
-            foreach (var name in new[] { "depth_shadow", "proj_shadow", "world_shadow", "skyocclusion" })
-                Scalar("sceneMat.uking_dynamic_" + name + "_off", 1);
+            Scalar("sceneMat.uking_dynamic_proj_shadow_off", 1);
+            Scalar("sceneMat.uking_dynamic_world_shadow_off", 1);
+            Scalar("sceneMat.uking_dynamic_skyocclusion_off", 1);
             Scalar("sceneMat.uking_dynamic_depth_shadow_off", shadow == null ? 1 : 0);
             Scalar("sceneMat.uking_dynamic_depth_shadow_scale", 1);
             Vector("env.cShadowFade", 0, 0, 100000, 100000);
@@ -156,7 +105,10 @@ internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
             // The native cascade consumes view-space positions and row-dot matrices.
             var shadowTransform = shadow == null ? Matrix4x4.Identity : invView * shadow.Camera *
                 Matrix4x4.CreateScale(.5f) * Matrix4x4.CreateTranslation(.5f, .5f, .5f);
-            for (int i = 0; i < 4; i++) Matrix("context.cCascadeMtx[" + i + "]", shadowTransform, false);
+            Matrix("context.cCascadeMtx[0]", shadowTransform, false);
+            Matrix("context.cCascadeMtx[1]", shadowTransform, false);
+            Matrix("context.cCascadeMtx[2]", shadowTransform, false);
+            Matrix("context.cCascadeMtx[3]", shadowTransform, false);
             // Captured game weather and fog do not belong to an isolated actor preview.
             Vector("env.cSkyFogDistance", 0, 0, 0, 0);
             Vector("env.cSkyHeightParam", 0, 0, 0, 0);
@@ -170,15 +122,14 @@ internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
             Check("scene uniforms");
             program.ScenePass = _scenePass;
         }
-        for (int i = 0; i < 6; i++)
+        foreach (int i in program.TextureUnits)
         {
             gl.ActiveTexture((TextureUnit)((int)TextureUnit.Texture0 + i));
             // A declared but missing _e0 is an empty glow mask, not a fully emissive surface.
             uint missing = i == 2 ? 0xffff8080u : i == 3 && material.Samplers[i] != null ? 0xff000000u : 0xffffffffu;
             gl.BindTexture(TextureTarget.Texture2D, textures[i] == 0 ? Fallback("sampler2D", missing) : textures[i]);
-            gl.Uniform1(Location($"cTexture{i}"), i);
         }
-        foreach (var binding in program.Globals)
+        if (!consecutive) foreach (var binding in program.Globals)
         {
             gl.ActiveTexture((TextureUnit)((int)TextureUnit.Texture0 + binding.Unit));
             uint texture = binding.Name == "cGSys07_DepthShadowCascade" && shadow != null ? shadow.Texture : binding.Texture;
@@ -195,7 +146,6 @@ internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
                 else if(binding.Name=="cGSysRenderTargetColor" && scene!=null)texture=scene.ColorTexture;
             }
             gl.BindTexture(binding.Target, texture);
-            gl.Uniform1(Location(binding.Name), binding.Unit);
         }
         Scalar("ptSceneReady", scene == null ? 0 : 1);
         Check("samplers");
@@ -204,6 +154,7 @@ internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
             gl.ValidateProgram(program.Id); gl.GetProgram(program.Id, ProgramPropertyARB.ValidateStatus, out int valid);
             if (valid == 0) throw new InvalidOperationException("BotW validation: " + gl.GetProgramInfoLog(program.Id));
         }
+        return program.Id;
     }
     private uint IconAnalyzedLight(float ambient)
     {
@@ -237,22 +188,6 @@ internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
     }
     private void Scalar(string name, float value) => gl.Uniform1(Location(name), value);
     private void Vector(string name, float x, float y, float z, float w) => gl.Uniform4(Location(name), x, y, z, w);
-    private void Set(string name, string type, float[] v)
-    {
-        int location = Location(name); if (location < 0 || v.Length == 0) return;
-        fixed (float* p = v)
-        {
-            switch (type)
-            {
-                case "float": gl.Uniform1(location, v[0]); break;
-                case "vec2" when v.Length >= 2: gl.Uniform2(location, 1, p); break;
-                case "vec3" when v.Length >= 3: gl.Uniform3(location, 1, p); break;
-                case "vec4" when v.Length >= 4: gl.Uniform4(location, 1, p); break;
-                case "mat2x4" when v.Length >= 8: gl.UniformMatrix2x4(location, 1, false, p); break;
-                case "mat3x4" when v.Length >= 12: gl.UniformMatrix3x4(location, 1, false, p); break;
-            }
-        }
-    }
     private void Matrix(string name, Matrix4x4 value, bool affine)
     {
         // Native GLSL multiplies row vectors, unlike the older preview shaders.
@@ -260,7 +195,7 @@ internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
         if (affine) gl.UniformMatrix3x4(Location(name), 1, false, (float*)&value);
         else gl.UniformMatrix4(Location(name), 1, false, (float*)&value);
     }
-    private ProgramState Create(string defines)
+    private NativeMaterialState Create(string defines)
     {
         Check("before compilation");
         string vsSource = BotwShaderSource.Build("Material.vert", defines, es);
@@ -272,22 +207,25 @@ internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
             id = gl.CreateProgram(); gl.AttachShader(id, vs); gl.AttachShader(id, fs);
             string[] attrs = ["aPosition", "aNormal", "aTexCoord0", "aTexCoord1", "aTexCoord2", "aTexCoord3", "unused", "aTangent", "aColor", "aColor1"];
             for (uint i = 0; i < attrs.Length; i++) gl.BindAttribLocation(id, i, attrs[i]);
+            gl.BindAttribLocation(id, 10, "ptInstance");
             gl.LinkProgram(id); gl.GetProgram(id, ProgramPropertyARB.LinkStatus, out int linked);
             Check("link");
             if (linked == 0) throw new InvalidOperationException("BotW native shader link: " + gl.GetProgramInfoLog(id));
             var globals = new List<(string, int, TextureTarget, uint)>();
             int unit = 6;
-            foreach (var group in Regex.Matches(vsSource + fsSource, @"uniform\s+(sampler\w+)\s+(\w+)\s*;").Cast<Match>().GroupBy(m => m.Groups[2].Value))
+            foreach (var (name, type) in BotwShaderSource.GlobalSamplers(defines))
             {
-                string name = group.Key, type = group.First().Groups[1].Value;
-                if (Regex.IsMatch(name, @"^cTexture[0-5]$") || gl.GetUniformLocation(id, name) < 0) continue;
+                if (gl.GetUniformLocation(id, name) < 0) continue;
                 if (unit >= gl.GetInteger(GLEnum.MaxCombinedTextureImageUnits)) throw new NotSupportedException("BotW material exceeds GPU sampler limit.");
                 uint color = name.Contains("LightAnalyzed", StringComparison.Ordinal) ? 0xff505050u :
                     name.Contains("Shadow", StringComparison.Ordinal) || name.Contains("Occlusion", StringComparison.Ordinal) ? 0xffffffffu : 0x00000000u;
                 globals.Add((name, unit++, Target(type), Fallback(type, color)));
             }
             var locations = BotwShaderSource.Fields.ToDictionary(f => f.Name, f => gl.GetUniformLocation(id, f.Name), StringComparer.Ordinal);
-            return new(id, locations, globals, BotwShaderSource.Fields.Where(f => locations[f.Name] >= 0).ToArray());
+            var program = new NativeMaterialState(id, locations, globals);
+            foreach (var f in BotwShaderSource.Fields)
+                program.Add(locations[f.Name], f.Name, f.Type, f.Default, f);
+            return program;
         }
         catch { if (id != 0) gl.DeleteProgram(id); throw; }
         finally { gl.DeleteShader(vs); if (fs != 0) gl.DeleteShader(fs); }
@@ -334,9 +272,9 @@ internal sealed unsafe class BotwNativeRenderer(GL gl, bool es) : IDisposable
     }
     public void Dispose()
     {
-        foreach (var p in _programs.Values) gl.DeleteProgram(p.Id);
+        _cache?.Dispose();
         foreach (uint t in _fallbacks.Values) gl.DeleteTexture(t);
         if (_iconAnalyzedLight != 0) gl.DeleteTexture(_iconAnalyzedLight);
-        _programs.Clear(); _fallbacks.Clear();
+        _fallbacks.Clear();
     }
 }

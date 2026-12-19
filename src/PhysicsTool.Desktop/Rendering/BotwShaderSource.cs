@@ -64,10 +64,16 @@ internal static class BotwShaderSource
         return string.Join("\n", options.Where(p => Regex.IsMatch(p.Key, @"^[A-Za-z_]\w*$"))
             .Select(p => $"#define {p.Key} {p.Value.ToString(CultureInfo.InvariantCulture)}")) + "\n";
     }
+    private static readonly ConcurrentDictionary<bool, (string Name, string Type)[]> Samplers = new();
+    private static bool IsField(string defines) => defines.Contains("#define PT_FIELD_SCENE 1", StringComparison.Ordinal);
+    internal static (string Name, string Type)[] GlobalSamplers(string defines) =>
+        Samplers.GetOrAdd(IsField(defines), field => NativeMaterialState.GlobalSamplers(
+            Template("Material.vert", field), Template("Material.frag", field), 6));
+    private static string Template(string name, bool field) =>
+        Sources.GetOrAdd((name, field), key => Prepare(key.Name, key.Field));
     internal static string Build(string name, string defines, bool es)
     {
-        bool field = defines.Contains("#define PT_FIELD_SCENE 1", StringComparison.Ordinal);
-        string source = Sources.GetOrAdd((name, field), key => Prepare(key.Name, key.Field));
+        string source = Template(name, IsField(defines));
         return (es ? "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp sampler2DArrayShadow;\nprecision highp sampler3D;\n" : "#version 150\n#extension GL_ARB_shader_bit_encoding : require\n")
             + "#define fma(a,b,c) ((a)*(b)+(c))\n" + defines + source;
     }
@@ -145,6 +151,9 @@ internal static class BotwShaderSource
                 "#if PT_GROUND_MATERIAL\nif(ptHasContact) oColor.a=-1.0;\n#endif\n#if PT_FIELD_SCENE\noColor.rgb=c;\n#else\n" +
                 "oColor.rgb=mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c));\n#endif\n oColor.rgb=mix(oColor.rgb,vec3(1.0,0.65,0.12),ptSelected*0.45\n#if PT_GROUND_MATERIAL\n*(1.0-ptTileWeight)\n#endif\n); }\n";
         }
+        // Remove unused skin attributes before adding the placement matrix.
+        if (name == "Material.vert")
+            source = ModelGlRenderer.InstanceVertex(Regex.Replace(source, @"\bin\s+u?vec4\s+aBlend(?:Weight|Index)[01];", ""));
         return source;
     }
 }

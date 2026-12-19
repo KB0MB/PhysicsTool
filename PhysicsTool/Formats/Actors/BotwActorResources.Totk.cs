@@ -66,19 +66,88 @@ internal sealed partial class BotwActorResources
         }
     }
 
-    private void ReadTotkReferences()
+    internal bool HasActiveRigidBody { get; private set; }
+
+    internal bool NoPhysicsReference { get; private set; }
+
+    private string? _totkAsInfo;
+
+    internal int? KorokPalette { get; private set; }
+
+    // The empty UMii model descriptor is intentional. Its body, mask and
+    // accessories are independent resources, with a shared color key.
+    private bool ReadKorokParts(IDictionary<string, Byml> components)
+    {
+        if (!components.TryGetValue("UMiiRef", out var reference) ||
+            string.IsNullOrWhiteSpace(reference.GetString())) return false;
+        var config = TotkParameters(reference.GetString());
+        if (!config.TryGetValue("Race", out var race) || race.GetString() != "Korog" ||
+            !config.TryGetValue("Korog", out var options)) return false;
+        var parts = options.GetMap();
+        int Index(string key, string prefix, int max)
+        {
+            if (!parts.TryGetValue(key, out var value) || value.Type != BymlNodeType.String) return -1;
+            string s = value.GetString();
+            return s.StartsWith(prefix, StringComparison.Ordinal) && int.TryParse(s.AsSpan(prefix.Length), out int i)
+                && i >= 0 && i <= max ? i : -1;
+        }
+        int mask = parts.ContainsKey("Mask") ? Index("Mask", "Mask", 8) : 0;
+        // Dynamic puzzle spawns have no fixed identity in the actor pack.
+        if (mask < 0) return false;
+        void Part(string name, string bone) => Models.Add(new(name + "." + name, name, bone));
+        Part("UMii_Korogu_BodyC_M_000", "");
+        Part($"UMii_Korogu_Face_M_{mask:D3}", "Head");
+        int left = Index("LeftPlant", "Plant", 2), right = Index("RightPlant", "Plant", 1);
+        if (left >= 0) Part($"UMii_Korogu_PlantL_C_{left:D3}", "Weapon_L");
+        if (right >= 0) Part($"UMii_Korogu_PlantR_C_{right:D3}", "Weapon_R");
+        KorokPalette = Math.Max(0, Index("SkinColor", "Color", 4));
+        return true;
+    }
+
+    internal IReadOnlyList<string> ReadAutoPlayMaterials()
+    {
+        if (string.IsNullOrWhiteSpace(_totkAsInfo)) return [];
+        var info = TotkParameters(_totkAsInfo);
+        if (!info.TryGetValue("AutoPlayMaterials", out var clips)) return [];
+        var names = new List<string>();
+        foreach (var clip in clips.GetArray())
+            if (clip.GetMap().TryGetValue("FileName", out var name) && !string.IsNullOrWhiteSpace(name.GetString()))
+                names.Add(name.GetString());
+        return names;
+    }
+
+    private void ReadTotkReferences(bool allowModelLess)
     {
         var actor = TotkParameters($"Actor/{ActorName}.engine__actor__ActorParam.bgyml");
         var components = actor["Components"].GetMap();
+        if (components.TryGetValue("ASInfoRef", out var asInfo)) _totkAsInfo = asInfo.GetString();
+        NoPhysicsReference = !components.TryGetValue("PhysicsRef", out var physics) || string.IsNullOrWhiteSpace(physics.GetString());
         if (components.TryGetValue("ArmorRef", out var armorRef) && !string.IsNullOrWhiteSpace(armorRef.GetString()))
             ArmorEarRotationDegrees = ReadTotkEarRotation(TotkParameters(armorRef.GetString()), Warnings);
-        if (!components.TryGetValue("ModelInfoRef", out var modelRef)) throw new InvalidDataException("This TotK actor has no model reference.");
+        if (!components.TryGetValue("ModelInfoRef", out var modelRef) || string.IsNullOrWhiteSpace(modelRef.GetString()))
+        {
+            if (allowModelLess) return;
+            throw new InvalidDataException("This TotK actor has no model reference.");
+        }
         var model = TotkParameters(modelRef.GetString());
-        var project = model["ModelProjectName"].GetString();
-        var name = model["FmdbName"].GetString();
-        Models.Add(new(project + "." + name, name, ""));
-        AnimationResources.Add(project + ".anim");
-        if (components.TryGetValue("AnimationRef", out var animationRef))
+        var project = model.TryGetValue("ModelProjectName", out var projectRef) ? projectRef.GetString() : null;
+        var name = model.TryGetValue("FmdbName", out var nameRef) ? nameRef.GetString() : null;
+        if (string.IsNullOrWhiteSpace(project) && string.IsNullOrWhiteSpace(name))
+        {
+            if (!modelRef.GetString().Contains("/UMii_Korogu_", StringComparison.Ordinal) || !ReadKorokParts(components))
+            {
+                if (allowModelLess) return;
+                throw new InvalidDataException("This TotK actor has no model reference.");
+            }
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(project) || string.IsNullOrWhiteSpace(name))
+                throw new InvalidDataException($"Incomplete TotK model reference: project '{project}', model '{name}'.");
+            Models.Add(new(project + "." + name, name, ""));
+            AnimationResources.Add(project + ".anim");
+        }
+        if (components.TryGetValue("AnimationRef", out var animationRef) && !string.IsNullOrWhiteSpace(animationRef.GetString()))
         {
             var animation = TotkParameters(animationRef.GetString());
             if (animation.TryGetValue("AnimationResources", out var resources))
@@ -92,16 +161,19 @@ internal sealed partial class BotwActorResources
                     if (!AnimationResources.Contains(resource)) AnimationResources.Add(resource);
                 }
         }
-        ReadTotkPhysicsReferences(components);
+        ReadTotkPhysicsReferences(components, actor.TryGetValue("Category", out var category) && category.GetString() == "ObjectGeneralActive");
         Warnings.Add("TotK preview uses approximate lighting and cloth reactions; animation state machines and generated material expressions are not reproduced.");
     }
 
-    private void ReadTotkPhysicsReferences(IDictionary<string, Byml> components)
+    private void ReadTotkPhysicsReferences(IDictionary<string, Byml> components, bool activeObject)
     {
         if (!components.TryGetValue("PhysicsRef", out var physicsRef) || string.IsNullOrWhiteSpace(physicsRef.GetString())) return;
         var physics = TotkParameters(physicsRef.GetString());
         if (!physics.TryGetValue("ControllerSetPath", out var controllerPath) || string.IsNullOrWhiteSpace(controllerPath.GetString())) return;
         var controller = TotkParameters(controllerPath.GetString());
+        HasActiveRigidBody = activeObject &&
+            controller.TryGetValue("RigidBodyEntityNamePathAry", out var bodies) && bodies.GetArray().Count > 0 &&
+            controller.TryGetValue("ShapeNamePathAry", out var shapes) && shapes.GetArray().Count > 0;
         PhysicsFiles.AddRange(ResolveTotkPhysicsFiles(controller, TotkParametersForReference));
     }
 

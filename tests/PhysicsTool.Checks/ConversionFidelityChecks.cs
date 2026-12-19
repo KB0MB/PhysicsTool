@@ -81,14 +81,15 @@ internal static class ConversionFidelityChecks
                 ParticleC = 2, ParticleD = 3, WeightA = .5f, WeightB = .5f, WeightC = -.5f, WeightD = -.5f,
                 BendStiffness = -.1f, RestCurvature = 1, UseRestPoseConfig = true,
                 ClampBendStiffness = true, MaxRestPoseHeightSq = limit };
+            preview.ConstraintSets.Add(new() { Index = 0, Kind = "hclBendStiffnessConstraintSet" });
             preview.BendStiffnessConstraints.Add(bend);
             var solver = new HkclPreviewSimulator(preview);
-            typeof(HkclPreviewSimulator).GetMethod("SolveBendStiffness", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(solver, [0]);
+            solver.Step(1f / 60);
             var moved = solver.GetPositions().Any(p => Vector3.Distance(p.Value, preview.Particles[p.Key].Position) > 1e-5f);
             Require(moved == (limit > 1), "TotK curvature cutoff does not match native threshold/rotation behavior");
             bend.ClampBendStiffness = false;
             solver = new(preview);
-            typeof(HkclPreviewSimulator).GetMethod("SolveBendStiffness", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(solver, [0]);
+            solver.Step(1f / 60);
             Require(solver.GetPositions().Any(p => Vector3.Distance(p.Value, preview.Particles[p.Key].Position) > 1e-5f),
                 "BotW/unclamped bending was incorrectly suppressed");
         }

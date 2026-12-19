@@ -115,6 +115,16 @@ internal static class EquipmentStateChecks
         var bodyMesh = scene.Meshes.First(m => !m.Name.Contains("Weapon_"));
         scene.SetMeshVisible(bodyMesh.Index, false);
         Require(!scene.RestModel.Meshes.Any(m => m.Name.Contains("Mt_String")), "Stowed bow string still visible");
+        foreach (string shield in new[] { "Weapon_Shield_014", "Weapon_Shield_015" })
+        {
+            var reference=sources.Find(shield)!.Open(player.Roots).Models.Single();
+            Require(reference.Resource==shield && reference.Model==shield,"Base-only model list not resolved: "+shield);
+            scene.ChangeWeapons(new Dictionary<PlayerWeaponKind,PlayerWeaponSelection> { [PlayerWeaponKind.Shield]=new(shield,true) });
+            scene.Update(animation,12,true,0);
+            Require(scene.EquipmentAttachments.Values.Any(a=>a.Actor==shield && a.Bone=="Weapon_L"),"Missing shield attachment: "+shield);
+            Console.WriteLine("PASS: Base-only equipment preview "+shield);
+        }
+        scene.ChangeWeapons(selection);
         foreach (var arrow in new PlayerWeaponCatalog(player).Arrows)
         {
             selection[PlayerWeaponKind.Bow] = new("Weapon_Bow_023", true, arrow.Name);

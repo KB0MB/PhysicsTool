@@ -13,8 +13,10 @@ public sealed partial class PhysicsViewport : Control
 {
     internal bool ShowModelSelectionBounds { get; set; } = true;
     public VisualModelData? Model { get; private set; }
+    internal HashSet<int> HighlightedEdges { get; } = new();
     public HashSet<int> HiddenMeshes { get; } = new();
     public bool GpuReady { get; set; }
+    internal bool DeferSoftwarePreview { get; set; }
     internal bool HighPrecisionDepth { get; set; }
     private ModelDisplayMode _displayMode;
     public ModelDisplayMode DisplayMode
@@ -127,14 +129,16 @@ public sealed partial class PhysicsViewport : Control
             var color = Color.FromRgb((byte)(line.Color.X * 255), (byte)(line.Color.Y * 255), (byte)(line.Color.Z * 255));
             context.DrawLine(new Pen(new SolidColorBrush(color), 1), Project(line.Start), Project(line.End));
         }
-        if (Model != null && !GpuReady)
+        if (Model != null && !GpuReady && !DeferSoftwarePreview)
         {
-            var wire = new Pen(new SolidColorBrush(ViewportColor("#8CADA6", "#4B6B65")), .7);
+            var normalWire = new Pen(new SolidColorBrush(ViewportColor("#8CADA6", "#4B6B65")), .7);
+            var selectedWire = new Pen(Brushes.Gold, 1.5);
             var stride = Math.Max(1, (int)Math.Ceiling(Model.TriangleCount / 30000d)) * 3;
             for (int index = 0; index < Model.Meshes.Count; index++)
             {
                 if (HiddenMeshes.Contains(index)) continue;
                 var mesh = Model.Meshes[index];
+                var wire = HighlightedEdges.Contains(index) ? selectedWire : normalWire;
                 Point Vertex(uint i) { var offset = checked((int)i * 8); return Project(new(mesh.Vertices[offset], mesh.Vertices[offset + 1], mesh.Vertices[offset + 2])); }
                 for (int i = 0; i + 2 < mesh.Indices.Length; i += stride)
                 { var a = Vertex(mesh.Indices[i]); var b = Vertex(mesh.Indices[i + 1]); var c = Vertex(mesh.Indices[i + 2]); context.DrawLine(wire, a, b); context.DrawLine(wire, b, c); context.DrawLine(wire, c, a); }

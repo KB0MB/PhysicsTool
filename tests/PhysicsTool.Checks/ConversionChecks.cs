@@ -12,8 +12,59 @@ using System.Security.Cryptography;
 internal static class ConversionChecks
 {
     private static void Require(bool value, string message) { if (!value) throw new Exception(message); }
+    internal static void SkeletonNames()
+    {
+        foreach (string bone in new[] { "Head", "Neck", "Clavicle_L", "Spine_2", "Collidable_Head_5" })
+        {
+            Require(BotwSkeletonNames.Local("Link_RaulSkin:" + bone) == bone, "TotK player namespace leaked into HKCL");
+            Require(BotwSkeletonNames.Support("Link_RaulSkin:" + bone) == "Link:" + bone, "External support bone lost its owner");
+            Require(BotwSkeletonNames.Local("Link:" + bone) == bone, "Native player binding changed");
+        }
+        foreach (string name in new[] { "Hairback_A_1_Armor", "Npc:Head", "Link_RaulSkin_Upper" })
+            Require(BotwSkeletonNames.Local(name) == name && BotwSkeletonNames.Support(name) == name, "Unrelated bone renamed");
+        BotwSkeletonNames.CheckAliases(["Head", "Link_RaulSkin:Head"], BotwSkeletonNames.Support);
+        try
+        {
+            BotwSkeletonNames.CheckAliases(["Head", "Link_RaulSkin:Head"], BotwSkeletonNames.Local);
+            throw new Exception("Ambiguous cloth binding accepted");
+        }
+        catch (InvalidDataException) { }
+    }
+
+    private static void Compatibility()
+    {
+        var p = new ParticlePreviewData();
+        p.Bones.Add(new() { Index = 1, Name = "Link:Neck" });
+        p.Bones.Add(new() { Index = 2, Name = "Head", ParentIndex = 1, Position = new(0, .12f, 0) });
+        p.Bones.Add(new() { Index = 3, Name = "Hood", ParentIndex = 2 });
+        p.BoneBindings.Add(new() { BoneIndex = 3 });
+        p.Particles.Add(new() { Radius = .08f, CollisionMask = 4 });
+        p.Colliders.Add(new() { BoneIndex = 1, CollisionBit = 2 });
+        p.LocalRanges.Add(new() { MaximumDistance = .16f });
+        bool Risk() => BotwCompatibility.CollarRisk(p, out _, out _);
+        Require(Risk(), "Missed headgear with large collar contact and travel");
+        p.LocalRanges[0].MaximumDistance = .05f;
+        Require(!Risk(), "Short travel flagged");
+        p.LocalRanges[0].MaximumDistance = .16f;
+        p.Particles[0].CollisionMask = 2;
+        Require(!Risk(), "Inactive collar contact flagged");
+        p.Particles[0].CollisionMask = 4;
+        p.Bones[2].ParentIndex = 1;
+        Require(!Risk(), "Non-head attachment flagged");
+
+        var parent = new VisualModelBone { Index = 2, Position = new(1, 2, 3) };
+        var child = new VisualModelBone { Index = 3, ParentIndex = 2, Position = new(1, 2.08f, 3) };
+        var pose = new BphyssbPoseBone(3, 2, default, new(0, 0, 0, -1));
+        Require(BotwCompatibility.RestDifference(pose, child, parent, out var t, out _, out var d, out var angle)
+            && Math.Abs(d - .08f) < 1e-5 && angle == 0, "Rest comparison ignored parent space or quaternion sign");
+        Require(!BotwCompatibility.RestDifference(pose with { Translation = t }, child, parent, out _, out _, out _, out _),
+            "Equivalent pose flagged");
+    }
+
     public static void Run(string output)
     {
+        SkeletonNames();
+        Compatibility();
         var folder = Path.Combine(output, "conversion"); Directory.CreateDirectory(folder);
         foreach (var format in new[] { 0, 1, 2 })
         {
@@ -21,6 +72,8 @@ internal static class ConversionChecks
             session.Edit((d, c) => { var p = d.GetParticleRows(c)[1]; p.Radius += .002f; d.UpdateParticleRows(c, [p]); });
             var before = session.Document.CaptureState(); var sourcePath = session.Path; var dirty = session.IsDirty; var undo = session.CanUndo;
             var conversion = new PhysicsConversion(session.Document, session.Path);
+            Require(conversion.CanReviewBotw == (format == 2), "Wrong conversion direction for BotW review");
+            if (format == 2) Require(conversion.ReviewBotwCompatibility(new()).Fixes.Count == 0, "Unrelated draft flagged");
             Require(conversion.SuggestedFileName == Path.GetFileNameWithoutExtension(session.Path) + conversion.Extension,
                 "Conversion renamed the source instead of changing its extension");
             foreach (var platform in new[] { HkclPlatform.WiiU, HkclPlatform.Switch })
@@ -35,6 +88,10 @@ internal static class ConversionChecks
                 reverse.Export(back, new(platform)); var restored = new HkclService(); restored.Load(back);
                 Require(restored.GetParticleRows(0).Count == session.Document.GetParticleRows(0).Count, "Reverse conversion lost particles");
                 var existing = SHA256.HashData(File.ReadAllBytes(file));
+                var stale = new BotwCompatibilityFix(BotwFixKind.CollisionRadius, 0, "Unknown", "Old value");
+                try { conversion.Export(file, new(platform, BotwFixes: [stale])); throw new Exception("Stale adjustment accepted"); }
+                catch (InvalidOperationException) { }
+                Require(existing.SequenceEqual(SHA256.HashData(File.ReadAllBytes(file))), "Rejected adjustment replaced output");
                 try { conversion.Export(file, new(platform, new Dictionary<int, float> { [0] = float.NaN })); throw new Exception("Invalid scales accepted"); }
                 catch (ArgumentException) { }
                 Require(existing.SequenceEqual(SHA256.HashData(File.ReadAllBytes(file))), "Failed export replaced existing output");
@@ -112,9 +169,10 @@ internal static class ConversionChecks
         Require(!window.OwnedWindows.Any() && window.Session.Document.CaptureState() == before && !window.Session.IsDirty, "Canceled conversion changed source");
         var job = new PhysicsConversion(window.Session.Document, window.Session.Path); dialog = new ConversionWindow(job, HkclPlatform.WiiU);
         var task = dialog.ShowDialog<PhysicsConversionOptions?>(window); Dispatcher.UIThread.RunJobs();
+        Require(Find<Button>("ReviewBotwCompatibility").IsEnabled, "BotW review unavailable");
         Find<ComboBox>("ConversionPlatform").SelectedIndex = 1; Find<TextBox>("ConversionMass0").Text = "2";
         Find<TextBox>("ConversionConstraint0").Text = "0.5"; Find<Button>("ConfirmConversion").RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Dispatcher.UIThread.RunJobs();
-        Require(task.IsCompletedSuccessfully && task.Result is { Platform: HkclPlatform.Switch } o && o.MassScales![0] == 2 && o.ConstraintScales![0] == .5f, "Scale/platform values not returned");
+        Require(task.IsCompletedSuccessfully && task.Result is { Platform: HkclPlatform.Switch } o && o.BotwFixes?.Count == 0 && o.MassScales![0] == 2 && o.ConstraintScales![0] == .5f, "Scale/platform values not returned");
         window.LoadPath(Path.Combine(output, "manual-0.hkcl")); window.ShowEditor(); Dispatcher.UIThread.RunJobs();
         Require(button.IsEnabled && Equals(button.Header, "Convert to...") &&
             button.Items.OfType<MenuItem>().Select(i => i.Header).SequenceEqual(new[] { "TotK BPHCL", "OoT BPHCL (experimental)" }), "HKCL conversion menu wrong");

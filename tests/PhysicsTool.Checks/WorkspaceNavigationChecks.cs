@@ -19,7 +19,10 @@ internal static class WorkspaceNavigationChecks
     }
     private static void CheckDefaults(MainWindow window)
     {
+        var mapButton = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "MapEditing");
+        var iconButton = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "IconTool");
         window.ShowEditor(); Dispatcher.UIThread.RunJobs();
+        Require(!mapButton.IsVisible && !iconButton.IsVisible, "Tool launchers leaked into the editor");
         var particles = window.GetVisualDescendants().OfType<CheckBox>().Single(c => c.Name == "ViewportParticles");
         var colliders = window.GetVisualDescendants().OfType<CheckBox>().Single(c => c.Name == "ViewportColliders");
         var emission = window.GetVisualDescendants().OfType<CheckBox>().Single(c => c.Name == "ViewportEmission");
@@ -30,6 +33,7 @@ internal static class WorkspaceNavigationChecks
         Require(window.Viewport.ShowParticles && window.Viewport.ShowColliders && !window.Viewport.ShowEmission, "Viewport toggles no longer update rendering");
         particles.IsChecked = colliders.IsChecked = false; emission.IsChecked = true;
         window.ShowOverview(); Dispatcher.UIThread.RunJobs();
+        Require(mapButton.IsVisible && iconButton.IsVisible, "Back did not restore tool launchers");
     }
     internal static void Run(string output)
     {
@@ -60,57 +64,35 @@ internal static class WorkspaceNavigationChecks
         var window = new MainWindow(graphics: false); window.Show(); Dispatcher.UIThread.RunJobs();
         CheckDefaults(window);
         var original = window.Content;
+        Require(!window.GetVisualDescendants().OfType<Button>().Any(b=>Equals(b.Content,"Collision")), "Collision leaked onto the main menu");
         Require(!window.GetVisualDescendants().OfType<Button>().Any(b => b.Name == "OpenUmii" || Equals(b.Content, "UMii")), "Unreleased appearance editor menu leaked into release");
         foreach (var assembly in new[] { typeof(MainWindow).Assembly, typeof(PhysicsTool.Core.EditorSession).Assembly })
             Require(!assembly.GetTypes().Any(t => t.Name.StartsWith("Umii", StringComparison.OrdinalIgnoreCase)), "Unreleased appearance editor types leaked into release");
         var mapButton = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "MapEditing");
         Require(Equals(mapButton.Content, "Map Editing"), "Map Editing entry point missing");
         using (var frame = window.CaptureRenderedFrame()!) frame.Save(Path.Combine(output, "main-map-entry.png"));
-        window.ShowCollision(false); Dispatcher.UIThread.RunJobs();
-        Require(window.IsToolWorkspaceVisible && window.GetVisualDescendants().OfType<CollisionView>().Count() == 1, "Collision not embedded");
-        var view = window.CollisionWorkspace;
-        Require(!view!.GetVisualDescendants().OfType<Button>().Any(b => b.Content?.ToString() is "Shrine scene..." or "Map Editing"), "Map workspace is still nested in Collision");
-        Require(view!.Viewport.GetVisualAncestors().OfType<Control>().Any(c => !c.IsVisible), "Empty collision viewport is visible");
-        string mesh = Path.Combine(output, "collision.obj");
-        File.WriteAllText(mesh, "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\n");
-        var load = view.LoadPathAsync(mesh, true);
-        while (!load.IsCompleted) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(5); }
-        load.GetAwaiter().GetResult(); Dispatcher.UIThread.RunJobs();
-        Require(view.Viewport.Model != null && view.Viewport.GetVisualAncestors().OfType<Control>().All(c => c.IsVisible), "Loaded collision viewport stays hidden");
-        view!.GetVisualDescendants().OfType<TabControl>().Single(t => t.Name == "CollisionOptions").SelectedIndex = 1;
-        Dispatcher.UIThread.RunJobs();
-        view.GetVisualDescendants().OfType<NumericUpDown>().Single(n => n.Name == "CollisionScale").Value = 2;
-        window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "WorkspaceBack").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Require(ReferenceEquals(window.Content, original), "Back lost original workspace");
-        window.ShowCollision(false); Require(ReferenceEquals(view, window.CollisionWorkspace), "Collision state not retained");
-        Dispatcher.UIThread.RunJobs();
-        Require(view.GetVisualDescendants().OfType<NumericUpDown>().Single(n => n.Name == "CollisionScale").Value == 2, "Back lost collision settings");
-        window.ShowStaticCompoundAsync(null).GetAwaiter().GetResult(); Dispatcher.UIThread.RunJobs();
-        Require(window.GetVisualDescendants().OfType<BphscView>().Count() == 1, "BPHSC still opens separately");
-        window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "WorkspaceBack").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Require(window.GetVisualDescendants().OfType<CollisionView>().Single() == view, "BPHSC Back lost collision view");
-        using (var frame = window.CaptureRenderedFrame()!) frame.Save(Path.Combine(output, "collision-embedded.png"));
-        void Back() => window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "WorkspaceBack").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Back();
-        mapButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Dispatcher.UIThread.RunJobs();
+        void Back() => window.GetVisualDescendants().OfType<Button>().Single(b => b.Name=="WorkspaceBack").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        void OpenMap()
+        {
+            mapButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Dispatcher.UIThread.RunJobs();
+            var chooser=window.OwnedWindows.Single();
+            chooser.GetVisualDescendants().OfType<Button>().Single(b=>Equals(b.Content,"TOTK")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+        }
+        OpenMap();
         var map = window.GetVisualDescendants().OfType<ShrineSceneView>().Single();
         var timeout = System.Diagnostics.Stopwatch.StartNew();
         while (map.Busy && timeout.Elapsed < TimeSpan.FromSeconds(30)) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(5); }
         Require(!map.Busy, "Map browser scan did not finish");
-        Require(window.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text == "Map scene"), "Map scene title missing");
-        var search = map.GetVisualDescendants().OfType<TextBox>().Single(t => t.Name == "ShrineSceneSearch");
-        search.Text = "I-4";
+        Require(window.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text == "TotK Map Editor"), "Map scene title missing");
+        Require(!window.GetVisualDescendants().OfType<Button>().Any(b=>b.Name=="MapCollisionTools" && b.IsEffectivelyVisible),"Collision Options leaked into section browser");
         using (var frame = window.CaptureRenderedFrame()!) frame.Save(Path.Combine(output, "map-scene-browser.png"));
         map.OpenCompound!(null).GetAwaiter().GetResult(); Dispatcher.UIThread.RunJobs();
         Back();
         Require(window.GetVisualDescendants().OfType<ShrineSceneView>().Single() == map, "Map compound Back did not return to map");
         Back(); Require(ReferenceEquals(window.Content, original), "Map Back returned to Collision instead of main workspace");
-        window.ShowCollision(false); Dispatcher.UIThread.RunJobs();
-        Require(ReferenceEquals(view, window.CollisionWorkspace) && view.GetVisualDescendants().OfType<NumericUpDown>().Single(n => n.Name == "CollisionScale").Value == 2, "Map navigation lost collision state");
-        view.OpenStaticCompound!(null).GetAwaiter().GetResult(); Dispatcher.UIThread.RunJobs();
-        Back(); Require(window.GetVisualDescendants().OfType<CollisionView>().Single() == view, "Collision compound Back reused map destination");
-        Back(); mapButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Dispatcher.UIThread.RunJobs();
-        Require(window.GetVisualDescendants().OfType<ShrineSceneView>().Single() == map && search.Text == "I-4", "Map state was lost when switching workspaces");
+        OpenMap();
+        Require(window.GetVisualDescendants().OfType<ShrineSceneView>().Single() != map, "Closing the map workspace retained the old scene");
         foreach (string language in new[] { "fr", "es", "ja" })
         {
             UiLanguage.Set(language);

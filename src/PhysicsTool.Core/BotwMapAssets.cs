@@ -14,17 +14,121 @@ internal sealed class BotwMapAssets
     private readonly Dictionary<int, (uint Hash, string Name, ShrineTransform Transform, VisualModelData Model)> _markers = new();
     internal string[] ActorNames { get; private set; } = [];
     private VisualModelData? _terrain;
+    // The preview terrain is a regular grid per tile. Sample just the enclosing triangle.
+    internal float? TerrainHeight(Vector3 p)
+    {
+        if (_terrain==null) return null;
+        foreach (var mesh in _terrain.Meshes)
+        {
+            if (!mesh.Name.StartsWith("Terrain/",StringComparison.Ordinal)) continue;
+            var v=mesh.Vertices;
+            int side=(int)Math.Sqrt(v.Length/8);
+            if (side<2 || v.Length!=side*side*8 || p.X<v[0] || p.X>v[^8] || p.Z<v[2] || p.Z>v[^6]) continue;
+            float x=(p.X-v[0])*(side-1)/(v[^8]-v[0]);
+            float z=(p.Z-v[2])*(side-1)/(v[^6]-v[2]);
+            return (float)BotwTerrainWater.TriangleHeight((i,j)=>v[(j*side+i)*8+1],x,z,side);
+        }
+        return null;
+    }
+
+    // Sample deep lava only, once per terrain, and keep at most one source per cell.
+    // Channel 7 is the lava fraction, not a UV on terrain water.
+    private Vector3[]? _lavaPools;
+    internal Vector3[] LavaPools()
+    {
+        if (_terrain==null) return [];
+        if (_lavaPools!=null) return _lavaPools;
+        Dictionary<(int,int),Vector3> pools=[];
+        foreach (var mesh in _terrain.Meshes)
+        {
+            if (!mesh.Name.StartsWith("water:",StringComparison.Ordinal)) continue;
+            var v=mesh.Vertices;
+            for (int j=0;j+7<v.Length;j+=8)
+            {
+                if (v[j+7]<.99f || v[j+6]<2.5f) continue;
+                var p=new Vector3(v[j],v[j+1],v[j+2]);
+                // Leave a margin for airborne spatter between neighboring cells.
+                float x=p.X/48, z=p.Z/48;
+                int ix=(int)MathF.Round(x), iz=(int)MathF.Round(z);
+                if (MathF.Abs(x-ix)<.29f && MathF.Abs(z-iz)<.29f) pools.TryAdd((ix,iz),p);
+            }
+        }
+        return _lavaPools=[..pools.Values];
+    }
+
+    private VisualModelData? _clusters;
     internal VisualModelTexture? SunTexture { get; private set; }
     internal float? ShrineLightLongitude { get; private set; }
     internal Vector3 ShrineLightDirection { get; private set; }
     internal Vector3 ShrineBounce { get; private set; }
+    internal VisualModelBone? BeamSocket { get; private set; }
+    internal Vector3[] ElectricFeet { get; private set; } = [];
+    internal (Vector3 Back, Vector3 Front)? ElectricRods { get; private set; }
+    internal Vector3? FireTail { get; private set; }
+    internal Vector3 SearchlightSocket { get; private set; }
+    internal Dictionary<int,List<int>> CraterSurfaces { get; } = [];
+    internal Vector3[] WindRotors { get; private set; } = [];
+    internal Dictionary<int,int> WindShells { get; } = [];
+    internal Vector3? FountainTip { get; private set; }
     private readonly List<ToolboxAutoMaterialAnimation> _animations = [];
-    private sealed record PlacedLoop(ToolboxActorModel Model, ToolboxActorAnimation Clip, Vector3 Scale, int Offset);
+    private sealed record Socket(PlacedLoop Body, int Index, Matrix4x4 Bind, bool Rigid)
+    {
+        internal Matrix4x4 At(int frame) => Bind * Body.Palette(frame)[Index];
+    }
+
+    private sealed record PlacedLoop(ToolboxActorModel Model, ToolboxActorAnimation Clip, Vector3 Scale, int Offset,
+        Socket? Attachment = null)
+    {
+        // A body, its mask and both hand sockets share one pose per frame.
+        private int _bodyFrame = -1;
+        private Matrix4x4[]? _bodyPose;
+
+        internal Matrix4x4[] Palette(int frame)
+        {
+            if (Attachment == null)
+            {
+                if (_bodyPose == null || _bodyFrame != frame)
+                {
+                    _bodyPose = Model.SkinPalette(Clip, frame);
+                    _bodyFrame = frame;
+                }
+                return _bodyPose;
+            }
+            var socket=Attachment.At(frame);
+            if (Attachment.Rigid) return Enumerable.Repeat(socket,Model.RestPose.Bones.Count).ToArray();
+            var matrices=Model.SkinPalette(Clip,frame);
+            for (int i=0;i<matrices.Length;i++) matrices[i]*=socket;
+            return matrices;
+        }
+    }
+
+    private readonly record struct KorokLook(bool Flying,int Color,int Mask,int Left,int Right)
+    {
+        internal static bool Hidden(string name) => name is "Npc_HiddenKorokFly" or "Npc_HiddenKorokGround";
+        internal static KorokLook Read(BotwMapActor actor)
+        {
+            int Value(string key,int max) =>
+                int.TryParse(actor.Properties.FirstOrDefault(p=>p.Path==key)?.Value,out int v) && v>=0 && v<=max ? v : 0;
+            bool fly=actor.Name=="Npc_HiddenKorokFly";
+            return new(fly, Value("!Parameters/HiddenKorokBodyColor",4), Value("!Parameters/HiddenKorokMaskType",8),
+                fly ? 3 : Value("!Parameters/HiddenKorokLeftPlantType",2), Value("!Parameters/HiddenKorokRightPlantType",2));
+        }
+    }
+
+    private readonly Dictionary<KorokLook, VisualModelData> _koroks=[];
+    private readonly Dictionary<VisualModelData,List<PlacedLoop>> _korokLoops=[];
+    private VisualModelData? ActorModel(BotwMapActor actor) =>
+        KorokLook.Hidden(actor.Name) && _koroks.TryGetValue(KorokLook.Read(actor),out var model)
+            ? model : LocalModel(actor.Name);
     private readonly Dictionary<string, PlacedLoop> _loops = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Matrix4x4> _summitIdleOffsets = new(StringComparer.Ordinal);
     internal bool HasAnimatedMaterials => _animations.Count != 0;
-    internal void SampleMaterials(double seconds) { foreach (var animation in _animations) animation.Sample(seconds); }
-    internal bool HasModel(BotwMapActor actor) => _models.GetValueOrDefault(actor.Name)?.Meshes.Count > 0;
+    internal void SampleMaterials(double seconds)
+    {
+        foreach (var animation in _animations) animation.Sample(seconds);
+    }
+    internal VisualModelData? LocalModel(string actor) => _models.GetValueOrDefault(actor);
+    internal bool HasModel(BotwMapActor actor) => ActorModel(actor)?.Meshes.Count > 0;
     internal BotwMapAssets(BotwMapDocument document) => Document = document;
     internal static BotwMapAssets Load(BotwMapSources sources, string section, IProgress<string>? progress = null, CancellationToken cancellation = default)
     {
@@ -33,7 +137,9 @@ internal sealed class BotwMapAssets
         var layers = new[] { sources.Section(section, "Static"), sources.Section(section, "Dynamic") }.OfType<BotwMapSource>().ToArray();
         if (layers.Length == 0) throw new FileNotFoundException("No map placements found for " + section);
         var result = new BotwMapAssets(new(section, layers));
-        result.LoadModels(sources, result.Document.Actors.Select(a => a.Name), progress, cancellation);
+        var clusters = BotwMapClusters.Load(sources, section, result.Warnings, cancellation);
+        result.LoadModels(sources, result.Document.Actors.Select(a => a.Name).Concat(clusters.Select(c => c.Name)), progress, cancellation);
+        result.BuildClusters(clusters, cancellation);
         result.LoadEnvironment(sources, section, progress, cancellation);
         return result;
     }
@@ -73,10 +179,14 @@ internal sealed class BotwMapAssets
         var loadedTextures = new HashSet<string>(StringComparer.Ordinal);
         int count = 0;
         foreach (string name in pending)
+        foreach (KorokLook? look in KorokLook.Hidden(name)
+            ? Document.Actors.Where(a=>a.Name==name).Select(a=>(KorokLook?)KorokLook.Read(a)).Distinct().DefaultIfEmpty()
+            : new KorokLook?[]{null})
         {
             cancellation.ThrowIfCancellationRequested();
             progress?.Report($"Loading {section}: {name} ({++count})");
             VisualModelData? model = null;
+            List<PlacedLoop>? puzzleLoops=look.HasValue ? [] : null;
             try
             {
                 var references = new List<BotwActorModelReference>();
@@ -117,7 +227,7 @@ internal sealed class BotwMapAssets
                     {
                         var definitions = BotwAampReader.Read(asBytes).Root.FindChild("ASDefines");
                         string? stateFile = BotwActorResources.Objects(definitions)
-                            .FirstOrDefault(o => o.Find("Name")?.AsString() == (shrineEntrance ? "OpenWait" : "Constant"))?.Find("Filename")?.AsString();
+                            .FirstOrDefault(o => o.Find("Name")?.AsString() == (shrineEntrance ? "OffWait" : "Constant"))?.Find("Filename")?.AsString();
                         if (stateFile != null && (shrineEntrance || stateFile == "DungeonPart_Constant"))
                         {
                             string statePath = $"Actor/AS/{stateFile}.bas";
@@ -155,8 +265,7 @@ internal sealed class BotwMapAssets
                             var resource = data.Objects.FirstOrDefault(o => o.Hash == BotwAampWriter.Crc32("Base"))?.Find("Folder")?.AsString();
                             if (string.IsNullOrEmpty(resource)) continue;
                             int unitStart = references.Count;
-                            foreach (var unit in data.FindChild("Unit")?.Objects ?? [])
-                                if (unit.Find("UnitName")?.AsString() is { Length: > 0 } unitName) references.Add(new(resource, unitName, unit.Find("BindBone")?.AsString() ?? ""));
+                            BotwActorResources.AddModelUnits(references,data,name,resource);
                             // Merged shrine rooms omit Unit and store their geometry in the Base model.
                             if (references.Count == unitStart && name.StartsWith("DgnMrgPrt_", StringComparison.Ordinal))
                                 references.Add(new(resource, "Base", ""));
@@ -180,11 +289,11 @@ internal sealed class BotwMapAssets
                             }
                             if (race == "Korogu")
                             {
-                                int color = Value("korog", "skin_color");
+                                int color = look?.Color ?? Value("korog", "skin_color");
                                 parts[Part("BodyC_M_000")] = ("UMii_Korogu_Body", "UMii_Korogu_Body_ColorChange", color);
-                                parts[Part($"Face_M_{Value("korog", "mask"):D3}", "Head")] = ("UMii_Korogu_Face", "UMii_Korogu_Face_ColorChange", color);
+                                parts[Part($"Face_M_{look?.Mask ?? Value("korog", "mask"):D3}", "Head")] = ("UMii_Korogu_Face", "UMii_Korogu_Face_ColorChange", color);
                                 foreach (var (key, side) in new[]{("left_plant","L"),("right_plant","R")})
-                                    if (Value("korog", key) is > 0 and var plant)
+                                    if (((side=="L" ? look?.Left : look?.Right) ?? Value("korog", key)) is > 0 and var plant)
                                         Part($"Plant{side}_C_{plant - 1:D3}", "Weapon_" + side);
                             }
                             else
@@ -282,7 +391,13 @@ internal sealed class BotwMapAssets
                                     hiddenBones.Add(boneNames[i]);
                             }
                         }
-                        var animatedModel = new ToolboxActorModel(doc, reference.Model, textures, appearance, result.Warnings, hiddenMaterials, hiddenBones: hiddenBones);
+                        if (BotwMapSources.IsBeast(section) && name is "DgnObj_RemainsTerminalBody_A" or "DgnObj_RemainsClearTerminalBody_A_01")
+                        {
+                            // These models use opposite visibility keys for the map selection shells.
+                            float normal = name == "DgnObj_RemainsTerminalBody_A" ? 1 : 0;
+                            PlayerEquipmentState.ReadVisibility(doc, new(39, reference.Model, normal, normal), hiddenMaterials);
+                        }
+                        var animatedModel = new ToolboxActorModel(doc, reference.Model, textures, appearance, result.Warnings, hiddenMaterials, hiddenBones: hiddenBones, mapGeometry: true);
                         if (palette != null) animatedModel.AutoMaterials.ApplyState(palette, stateColor.Clip, stateColor.Frame, result.Warnings);
                         foreach(var animation in actorAnimations)if(!ReferenceEquals(doc,animation))animatedModel.AutoMaterials.AddAutomatic(animation,result.Warnings);
                         foreach (var clip in previewTracks.Where(t => t.Type is 62 or 63 or 64).Select(t => t.Clip).Distinct())
@@ -299,6 +414,22 @@ internal sealed class BotwMapAssets
                                     trackAlias: ("Mt_Sword_502_Blade", "Mt_Sword_503_Blade"));
                             else animatedModel.AutoMaterials.PlayState(doc, "Weapon_Sword_502_Max", result.Warnings);
                         }
+                        if (name is "FldObj_MapTower_A_01" or "FldObj_MapTower_A_01_First" or "FldObj_MapTowerLong_A_01" &&
+                            animationDocuments.TryGetValue("FldObj_MapTower_Animation", out var tower) && tower != null)
+                            animatedModel.AutoMaterials.PlayState(tower, "FldObj_MapTower_A_01_OffWait", result.Warnings);
+                        if (name is "RemainsWater" or "RemainsWind" or "RemainsFire" or "RemainsElectric" || (BotwMapSources.IsBeast(section) && (name.StartsWith("DgnObj_Ibutsu",StringComparison.Ordinal) || name == "DgnObj_RemainsClearTerminalBody_A_01")))
+                            animatedModel.AutoMaterials.PlayState(doc, "DgnObj_Ibutsu_Before", result.Warnings);
+                        if (BotwMapSources.IsBeast(section))
+                        {
+                            string? loop = name switch
+                            {
+                                "DgnObj_RemainsTerminalBody_A" => "DgnObj_RemainsTerminalBody_A_01_Roop",
+                                "DgnObj_WarpPoint_Remains" => "DgnObj_WarpPoint_WarpOnwait",
+                                "FldObj_Terminal_A_01" or "FldObj_DownloadTerminal_A_01" => "Obj_TouchTerminal_A_01_ActivateWait",
+                                _ => null
+                            };
+                            if (loop != null) animatedModel.AutoMaterials.PlayState(doc,loop,result.Warnings);
+                        }
                         if (animatedModel.AutoMaterials.HasTracks) result._animations.Add(animatedModel.AutoMaterials);
                         var actorModel = animatedModel.RestPose;
                         model ??= Empty();
@@ -309,8 +440,95 @@ internal sealed class BotwMapAssets
                             if (clip.FrameCount > 1 && !IsShrinePriest(name)) _loops[name] = new(animatedModel, clip, baseScale, model.Meshes.Count);
                             actorModel = animatedModel.Pose(clip, IsShrinePriest(name) ? idle.Start ?? 0 : 0);
                         }
+                        // Keep the raised trunk and its nozzle in the same field pose.
+                        if (name == "RemainsWater" && sources.Read("Model/DgnObj_IbutsuWaterField_A_Animation.sbfres") is {} field &&
+                            new ToolboxBfresDocument(field.Bytes).SkeletalAnimations.FirstOrDefault(a => (string)a.Name == "Field_Wait") is {} wait)
+                        {
+                            actorModel = animatedModel.Pose(new ToolboxActorAnimation((object)wait, reference.Resource),0);
+                            if (actorModel.Bones.FirstOrDefault(b=>b.Name=="Nose_12") is {} tip)
+                                result.FountainTip = (tip.Position + tip.AxisX * 4) * baseScale;
+                        }
+                        if (name == "RemainsWind" && sources.Read("Model/DgnObj_IbutsuWindField_A_Animation.sbfres") is {} flight &&
+                            new ToolboxBfresDocument(flight.Bytes).SkeletalAnimations.FirstOrDefault(a => (string)a.Name == "Wait") is {} flying)
+                        {
+                            var clip = new ToolboxActorAnimation((object)flying, reference.Resource);
+                            actorModel = animatedModel.Pose(clip,0);
+                            _loops[name] = new(animatedModel, clip, baseScale, model.Meshes.Count);
+                            WindRotors = actorModel.Bones.Where(b => b.Name.StartsWith("Propeller_", StringComparison.Ordinal))
+                                .Select(b => b.Position * baseScale).ToArray();
+                        }
+                        if (section == BotwMapSources.Medoh && name is ("DgnObj_IbutsuWindPropeller_A_01" or "DgnObj_IbutsuWindPropeller_A_02" or "DgnObj_Fan_A_01") &&
+                            doc.SkeletalAnimations.FirstOrDefault(a => string.Equals((string)a.Name, reference.Model + "_Auto", StringComparison.OrdinalIgnoreCase)) is {} rotor)
+                        {
+                            var clip = new ToolboxActorAnimation((object)rotor, reference.Resource);
+                            if (clip.FrameCount > 1) _loops[name] = new(animatedModel, clip, baseScale, model.Meshes.Count);
+                        }
+                        if (name == "RemainsElectric")
+                        {
+                            // Only the start of the first stride has no baked travel along the desert route.
+                            if (sources.Read("Model/DgnObj_IbutsuElectricField_A_Animation.sbfres") is {} walk &&
+                                new ToolboxBfresDocument(walk.Bytes).SkeletalAnimations.FirstOrDefault(a => (string)a.Name == "Move_Walk_Move_A") is {} stride)
+                                actorModel = animatedModel.Pose(new ToolboxActorAnimation((object)stride, reference.Resource),0);
+                            result.ElectricFeet = actorModel.Bones
+                                .Where(b => b.Name is "Arm_10_L" or "Arm_10_R" or "Leg_10_L" or "Leg_10_R")
+                                .Select(b => new Vector3(b.Position.X,0,b.Position.Z)*baseScale).ToArray();
+                            // Both electrodes are baked into the same rigid mesh without locator bones.
+                            if (actorModel.Meshes.FirstOrDefault(m=>m.Name.Contains("__Mt_DgnObj_IbtElectricFld_WallB_27__",StringComparison.Ordinal)) is {} rods)
+                            {
+                                var vertices=rods.Vertices;
+                                Vector3 front=default, back=default;
+                                for (int i=0;i+7<vertices.Length;i+=8)
+                                {
+                                    var v=new Vector3(vertices[i],vertices[i+1],vertices[i+2]);
+                                    if (v.Z>0 && v.Y>front.Y) front=v;
+                                    if (v.Z<0 && v.Y>back.Y) back=v;
+                                }
+                                if (front.Y>0 && back.Y>0) result.ElectricRods=(back*baseScale,front*baseScale);
+                            }
+                        }
+                        if (name == "RemainsFire")
+                        {
+                            // Place*_Wait and Field_Move include the mountain trajectory. Map placements already own that transform.
+                            if (sources.Read("Model/DgnObj_IbutsuFireField_A_Animation.sbfres") is {} fire &&
+                                new ToolboxBfresDocument(fire.Bytes).SkeletalAnimations.FirstOrDefault(a => (string)a.Name == "Wait_A") is {} rest)
+                                actorModel = animatedModel.Pose(new ToolboxActorAnimation((object)rest, reference.Resource),0);
+                            if (actorModel.Bones.FirstOrDefault(b=>b.Name=="Tail_8") is {} tail)
+                                result.FireTail = tail.Position * baseScale;
+                        }
+                        if (name == "RemainsFire_Drone_A_01" && actorModel.Bones.FirstOrDefault(b=>b.Name=="Searchlight") is {} lamp)
+                            result.SearchlightSocket = lamp.Position * baseScale;
+                        if (name is "SitRemainsWater" or "SitRemainsWind" or "SitRemainsFire" or "SitRemainsElec")
+                            result.BeamSocket = actorModel.Bones.FirstOrDefault(b=>b.Name=="Loc_Beam");
                         var transform = Matrix4x4.CreateScale(baseScale);
-                        if (parts.Count != 0)
+                        if (look is {} puzzle && reference.Model=="UMii_Korogu_BodyC_M_000" &&
+                            actorAnimations.SelectMany(a=>a.SkeletalAnimations).FirstOrDefault(a=>
+                                (string)a.Name==(puzzle.Flying ? "Default_Wait_Fly" : "Default_Wait")) is {} waitClip)
+                        {
+                            var idleClip=new ToolboxActorAnimation((object)waitClip,reference.Resource);
+                            puzzleLoops!.Add(new(animatedModel,idleClip,baseScale,model.Meshes.Count));
+                            actorModel=animatedModel.Pose(idleClip,0);
+                            body=animatedModel.RestPose;
+                        }
+                        if (puzzleLoops is { Count: > 0 } && reference.BindBone.Length!=0 &&
+                            body?.Bones.FirstOrDefault(b=>b.Name==reference.BindBone) is {} joint)
+                        {
+                            // Faces start upright; equipment is authored in the hand's local axes.
+                            var bind=joint.Name=="Head" ? Matrix4x4.CreateTranslation(joint.Position) : joint.WorldMatrix;
+                            ToolboxActorAnimation? spin=null;
+                            if (reference.Resource=="UMii_Korogu_PlantL_C_002")
+                            {
+                                string library=reference.Resource+"_Animation";
+                                if (!animationDocuments.TryGetValue(library,out var rotorDoc))
+                                    animationDocuments[library]=rotorDoc=sources.Read("Model/"+library+".sbfres") is {} bytes ? new(bytes.Bytes) : null;
+                                if (rotorDoc?.SkeletalAnimations.FirstOrDefault(a=>(string)a.Name==reference.Model+"_Equip") is {} equip)
+                                    spin=new ToolboxActorAnimation((object)equip,reference.Resource);
+                            }
+                            var attachment=new Socket(puzzleLoops[0],joint.Index,bind,spin==null);
+                            puzzleLoops.Add(new(animatedModel,spin ?? puzzleLoops[0].Clip,baseScale,model.Meshes.Count,attachment));
+                            transform=attachment.At(0)*transform;
+                            if (spin!=null) actorModel=animatedModel.Pose(spin,0);
+                        }
+                        else if (parts.Count != 0)
                         {
                             body ??= actorModel;
                             if (reference.BindBone.Length != 0 && body.Bones.FirstOrDefault(b => b.Name == reference.BindBone) is {} socket)
@@ -326,7 +544,12 @@ internal sealed class BotwMapAssets
             }
             catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
             { result.Warnings.Add(name + ": " + ex.Message); }
-            result._models[name] = model;
+            if (look is {} appearanceKey && model is { Meshes.Count: > 0 })
+            {
+                _koroks[appearanceKey]=model;
+                if (puzzleLoops is { Count: > 0 }) _korokLoops[model]=puzzleLoops;
+            }
+            if (!_models.ContainsKey(name) || _models[name]==null) _models[name]=model;
         }
     }
     private static Matrix4x4? ReadSummitIdleOffset(byte[] program)
@@ -348,9 +571,31 @@ internal sealed class BotwMapAssets
         return null;
     }
 
-    private Matrix4x4 PreviewMatrix(BotwMapActor actor) =>
-        (actor.Name, actor.Hash) is ("Enemy_Dragon_Grudge", 0xf29c34ae) or ("Enemy_Dragon_Grudge_Far", 0x282479a6) &&
-        _summitIdleOffsets.TryGetValue(actor.Name, out var offset) ? offset * actor.Matrix : actor.Matrix;
+    private float _electricGroundOffset;
+    internal Matrix4x4 PreviewMatrix(BotwMapActor actor)
+    {
+        if ((actor.Name,actor.Hash) is ("RemainsElectric",0x0266ec8d or 0x44c9c167) or
+            ("RemainsElectric_Far",0x373c7bfc or 0x209737e2))
+            return actor.Matrix * Matrix4x4.CreateTranslation(0,_electricGroundOffset,0);
+        return (actor.Name, actor.Hash) is ("Enemy_Dragon_Grudge", 0xf29c34ae) or ("Enemy_Dragon_Grudge_Far", 0x282479a6) &&
+            _summitIdleOffsets.TryGetValue(actor.Name, out var offset) ? offset * actor.Matrix : actor.Matrix;
+    }
+
+    // The roaming actor's route origin is above the dunes. Resolve the preview pose
+    // once on load so subsequent vertical edits still move it by the user's delta.
+    private void GroundElectricPose()
+    {
+        if (ElectricFeet.Length!=4 || Document.Actors.FirstOrDefault(a=>a.Name=="RemainsElectric" &&
+            a.Hash is 0x0266ec8d or 0x44c9c167) is not {} actor) return;
+        float gap=0;
+        foreach (var foot in ElectricFeet)
+        {
+            var p=Vector3.Transform(foot,actor.Matrix);
+            if (TerrainHeight(p) is not {} height || p.Y-height is <0 or >18) return;
+            gap=Math.Max(gap,p.Y-height);
+        }
+        _electricGroundOffset=-gap;
+    }
 
     private static bool IsShrinePriest(string name) => name.StartsWith("Npc_DungeonPriest", StringComparison.Ordinal);
 
@@ -412,7 +657,7 @@ internal sealed class BotwMapAssets
     }
     private void LoadEnvironment(BotwMapSources sources, string section, IProgress<string>? progress, CancellationToken cancellation)
     {
-        if (BotwMapSources.IsIndoor(section))
+        if (BotwMapSources.IsIndoor(section) && !BotwMapSources.IsBeast(section))
         {
             ShrineLightLongitude = 135; // WorldMgr's DungeonEnv default.
             if (sources.Read($"Map/DungeonData/{BotwMapSources.MapType(section)}/{section}.bdgnenv") is {} env)
@@ -441,7 +686,12 @@ internal sealed class BotwMapAssets
             result.SunTexture = sunTextures.GetValueOrDefault("Etc_Sun_A_Alb");
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { result.Warnings.Add("Sun: " + ex.Message); }
-        try { result._terrain = BotwMapTerrain.Load(sources, section, cancellation); }
+        if (BotwMapSources.IsBeast(section)) return;
+        try
+        {
+            result._terrain = BotwMapTerrain.Load(sources, section, cancellation);
+            GroundElectricPose();
+        }
         catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { result.Warnings.Add("Terrain: " + ex.Message); }
         cancellation.ThrowIfCancellationRequested();
     }
@@ -499,14 +749,51 @@ internal sealed class BotwMapAssets
         return area > 0 ? sum / area : Vector3.Zero;
     }
 
+    internal void BuildClusters(List<BotwMapClusters.Instance> instances, CancellationToken cancellation)
+    {
+        var placed = Empty();
+        long vertices = 0;
+        int omitted = 0;
+        // Place the uncommon props first so dense fields of grass cannot crowd out furniture.
+        foreach (var group in instances.GroupBy(i => i.Name).OrderBy(g => g.Count()))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (LocalModel(group.Key) is not {} model || model.Meshes.Count == 0)
+            {
+                Warnings.Add("No cluster model: " + group.Key);
+                continue;
+            }
+            long cost = model.Meshes.Sum(m => (long)m.Vertices.Length / 8);
+            int index = 0;
+            foreach (var item in group)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (vertices + cost > 1500000 || placed.Meshes.Count + model.Meshes.Count > 5000)
+                {
+                    omitted += group.Count() - index;
+                    break;
+                }
+                vertices += cost;
+                var matrix = item.Matrix;
+                string prefix = $"{BotwMapClusters.Prefix}{item.Name}/{index++}/";
+                foreach (var mesh in model.Meshes)
+                    ShrineSceneAssets.AddMesh(placed, mesh, matrix, prefix + mesh.Name);
+            }
+        }
+        if (omitted != 0) Warnings.Add($"{omitted} clustered scenery instances omitted at the preview limit.");
+        _clusters = placed.Meshes.Count == 0 ? null : placed;
+    }
+
     internal VisualModelData BuildModel()
     {
         var result = new VisualModelData { SourcePath = Document.Section, BoundsMinimum = new(float.MaxValue), BoundsMaximum = new(float.MinValue) }; RenderedActors = 0; long vertices = 0;
+        WindShells.Clear();
+        CraterSurfaces.Clear();
         var markers = Empty();
         var loops = new List<(PlacedLoop Loop, BotwMapActor Actor, int First)>();
         foreach (var actor in Document.Actors)
         {
-            if (_models.GetValueOrDefault(actor.Name) is not { } source || source.Meshes.Count == 0)
+            if (ActorModel(actor) is not { } source || source.Meshes.Count == 0)
             {
                 _placed.Remove(actor.Index);
                 if (!_markers.TryGetValue(actor.Index, out var marker) || marker.Name != actor.Name || marker.Hash != actor.Hash || marker.Transform != actor.Transform)
@@ -529,17 +816,36 @@ internal sealed class BotwMapAssets
             }
             vertices += cached.Model.Meshes.Sum(m => (long)m.Vertices.Length / 8);
             if (vertices > 16000000) throw new InvalidDataException("Section exceeds the 16 million preview vertex limit.");
-            if (_loops.TryGetValue(actor.Name, out var loop) && cached.Model.Meshes.Count >= loop.Offset + loop.Model.RestPose.Meshes.Count)
+            if (_korokLoops.TryGetValue(source,out var puzzle))
+                foreach (var part in puzzle)
+                    loops.Add((part,actor,result.Meshes.Count+part.Offset));
+            else if (_loops.TryGetValue(actor.Name, out var loop) && cached.Model.Meshes.Count >= loop.Offset + loop.Model.RestPose.Meshes.Count)
                 loops.Add((loop, actor, result.Meshes.Count + loop.Offset));
+            // The PTCL shield uses the placed barrier mesh, including any editor transform.
+            if (actor.Name == "RemainsWind_Barrier_A_01")
+                WindShells[actor.Index] = result.Meshes.Count;
+            if (BotwPtcl.IsLavaMesh(actor.Name))
+            {
+                List<int> surfaces=[];
+                for (int i=0;i<cached.Model.Meshes.Count;i++)
+                    if (cached.Model.Meshes[i].Name.Contains("__Mt_Lava",StringComparison.Ordinal))
+                        surfaces.Add(result.Meshes.Count+i);
+                CraterSurfaces[actor.Index]=surfaces;
+            }
             Append(cached.Model); RenderedActors++;
         }
         if (_terrain != null) Append(_terrain);
+        if (_clusters != null) Append(_clusters);
         // Hidden trigger volumes must not enlarge the scene's clipping range or initial framing.
         if (result.Meshes.Count == 0 && markers.Meshes.Count > 0) Append(markers);
         else { result.Meshes.AddRange(markers.Meshes); result.TriangleCount += markers.TriangleCount; }
         if (result.Meshes.Count == 0) result.BoundsMinimum = result.BoundsMaximum = BotwMapSources.Center(Document.Section);
         if (loops.Count > 0)
         {
+            foreach (var (loop, actor, first) in loops)
+                result.MapSkins.Add(new(first, loop.Model.SkinParts, Matrix4x4.CreateScale(loop.Scale) * PreviewMatrix(actor),
+                    seconds => (int)(seconds * loop.Clip.FramesPerSecond % loop.Clip.FrameCount),
+                    loop.Palette));
             var frames = new Dictionary<int,int>();
             result.SampleMapPose = Sample;
             IEnumerable<int> Sample(double seconds, ISet<int> hidden)
@@ -550,9 +856,10 @@ internal sealed class BotwMapAssets
                     int frame = (int)(seconds * loop.Clip.FramesPerSecond % loop.Clip.FrameCount);
                     if (frames.TryGetValue(first, out int previous) && previous == frame) continue;
                     frames[first] = frame;
-                    var pose = loop.Model.Pose(loop.Clip, frame);
+                    var pose = loop.Attachment?.Rigid==true ? loop.Model.RestPose : loop.Model.Pose(loop.Clip, frame);
                     var placed = Empty();
                     var matrix = Matrix4x4.CreateScale(loop.Scale) * PreviewMatrix(actor);
+                    if (loop.Attachment is {} socket) matrix=socket.At(frame)*matrix;
                     for (int i=0; i<pose.Meshes.Count; i++)
                     {
                         ShrineSceneAssets.AddMesh(placed, pose.Meshes[i], matrix, result.Meshes[first+i].Name);

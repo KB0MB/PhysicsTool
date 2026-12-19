@@ -8,10 +8,22 @@ internal static class TotkActorChecks
     public static void DumpTextures(string path, string output)
     {
         Directory.CreateDirectory(output);
+        var resources = new BotwActorResources(path); resources.PrepareTotkStrings();
+        foreach(var reference in resources.Models) {
+            var doc = new ToolboxBfresDocument(resources.ReadModel(reference.Resource)!);
+            if(doc.Resource is Syroot.NintenTools.NSW.Bfres.ResFile file)
+                foreach(var mat in file.Models.SelectMany(m=>m.Materials)) {
+                    Console.WriteLine($"{mat.Name}: {mat.ShaderAssign?.ShaderArchiveName}/{mat.ShaderAssign?.ShadingModelName} " +
+                        string.Join(", ",mat.TextureRefs.Select((n,i)=>mat.SamplerDict.GetKey(i)+"="+n)));
+                    var shader=mat.ShaderAssign;
+                    if(shader!=null) Console.WriteLine(string.Join(", ",Enumerable.Range(0,shader.ShaderOptions.Count).Select(i=>shader.ShaderOptionDict.GetKey(i)+"="+shader.ShaderOptions[i])));
+                }
+        }
         using var scene = BotwActorScene.Load(path);
         foreach (var mesh in scene.RestModel.Meshes)
         {
             var material = mesh.Material.Totk;
+            Console.WriteLine($"{mesh.Name} preview: {mesh.Texture?.Name}, {mesh.Material.Tint}, BotW={mesh.Material.Botw!=null} TotK={material!=null}");
             if (material == null) continue;
             Console.WriteLine(mesh.Name);
             for (int i = 0; i < material.Textures.Length; i++)

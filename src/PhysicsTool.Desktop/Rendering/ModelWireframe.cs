@@ -5,7 +5,9 @@ internal static class ModelWireframe
     internal static uint[] Edges(uint[] triangles)
     {
         var edges = new List<uint>();
-        var seen = new HashSet<ulong>();
+        // UInt64 hashes its halves with XOR, so consecutive grid edges
+        // collide heavily. Tuple hashing mixes both vertex IDs independently.
+        var seen = new HashSet<(uint, uint)>();
         for (var index = 0; index + 2 < triangles.Length; index += 3)
         {
             AddEdge(triangles[index], triangles[index + 1]);
@@ -17,7 +19,7 @@ internal static class ModelWireframe
         void AddEdge(uint a, uint b)
         {
             if (a == b) return;
-            var key = ((ulong)Math.Min(a, b) << 32) | Math.Max(a, b);
+            var key = a < b ? (a, b) : (b, a);
             if (!seen.Add(key)) return;
             edges.Add(a);
             edges.Add(b);

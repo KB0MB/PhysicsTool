@@ -41,18 +41,57 @@ internal sealed class BotwMapDocument
     private readonly HashSet<string> _scriptedChests = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int?> _enemyRevival = new(StringComparer.Ordinal);
     internal void SetEnemyRevival(string name, int? reset) => _enemyRevival[name] = reset;
-    private Dictionary<string, int> NewMainFieldFlags(IReadOnlySet<uint>? previousHashes = null)
+    private Dictionary<string, BotwPlacementFlags.Flag> NewMainFieldFlags(string[] roots, string folder, IReadOnlySet<uint>? previousHashes)
     {
-        var flags = new Dictionary<string, int>(StringComparer.Ordinal);
+        var flags = new Dictionary<string, BotwPlacementFlags.Flag>(StringComparer.Ordinal);
         foreach (var a in Actors.Where(a => previousHashes == null ? a.Record < 0 : !previousHashes.Contains(a.Hash)))
         {
             int? reset = IsChest(a) && !_scriptedChests.Contains(a.Name) && a.Name != "TBox_Field_Gamble" ? 0 :
                 _enemyRevival.GetValueOrDefault(a.Name);
             if (reset == null) continue;
             if (a.Properties.Any(p => p.Path == "!Parameters/EnableRevival" && string.Equals(p.Value, "false", StringComparison.OrdinalIgnoreCase))) reset = 0;
-            flags.Add(FormattableString.Invariant($"MainField_{a.Name}_{a.Hash}"), reset.Value);
+            flags.Add(FormattableString.Invariant($"MainField_{a.Name}_{a.Hash}"), new(reset.Value));
         }
+        if (!Actors.Any(IsMannequin)) return flags;
+
+        // Compare against the dump, not the last session: previously exported
+        // mannequins may still need flags, while untouched vanilla shops do not.
+        var vanilla = new BotwMapSources(roots);
+        var stockLayers = new[] { "Static", "Dynamic" }.Select(l => vanilla.Section(Section, l)).OfType<BotwMapSource>().ToArray();
+        var stockActors = new BotwMapDocument(Section, stockLayers).Actors;
+        var stockFlags = MannequinFlags(stockActors, stockActors);
+        var owners = Actors.ToList();
+        if (Sources.Count == 1)
+        {
+            // A YAML save contains one layer; its ForSale owner can be in the other.
+            var effective = BotwMapSources.WithOverlay(BotwMapSources.ModRoots(Directory.GetParent(folder)!.Parent!.FullName), roots);
+            string other = Sources[0].Relative.EndsWith("_Static.smubin", StringComparison.Ordinal) ? "Dynamic" : "Static";
+            if (effective.Section(Section, other) is {} source) owners.AddRange(new BotwMapDocument(Section, [source]).Actors);
+        }
+        foreach (var (name, flag) in MannequinFlags(Actors, owners))
+            if (!stockFlags.ContainsKey(name)) flags[name] = flag;
         return flags;
+    }
+    private static bool IsMannequin(BotwMapActor actor) => actor.Name.StartsWith("Mannequin_", StringComparison.Ordinal);
+    private static Dictionary<string, BotwPlacementFlags.Flag> MannequinFlags(IEnumerable<BotwMapActor> placements, IEnumerable<BotwMapActor> owners)
+    {
+        var result = new Dictionary<string, BotwPlacementFlags.Flag>(StringComparer.Ordinal);
+        var npcs = owners.Where(a => a.Name.StartsWith("Npc_", StringComparison.Ordinal)).ToDictionary(a => a.Hash, a => a.Name);
+        foreach (var actor in placements.Where(IsMannequin))
+        {
+            result[FormattableString.Invariant($"MainField_{actor.Name}_{actor.Hash}")] = new(3);
+            string? item = actor.Properties.FirstOrDefault(p => p.Path == "!Parameters/EquipArmorName1")?.Value;
+            if (string.IsNullOrWhiteSpace(item)) continue;
+            foreach (var link in actor.Properties.Where(p => p.Value == "ForSale" && p.Path.StartsWith("LinksToObj/", StringComparison.Ordinal)
+                && p.Path.EndsWith("/DefinitionName", StringComparison.Ordinal)))
+            {
+                var dest = actor.Properties.FirstOrDefault(p => p.Path == link.Path[..^"DefinitionName".Length] + "DestUnitHashId");
+                if (dest != null && long.TryParse(dest.Value, System.Globalization.CultureInfo.InvariantCulture, out long id)
+                    && npcs.TryGetValue(unchecked((uint)id), out var npc))
+                    result[$"{npc}_{item}"] = new(3, ShopStock: true);
+            }
+        }
+        return result;
     }
     internal const string ChestContentsPath = "!Parameters/DropActor";
     private static readonly BotwMapProperty[] ChestSwitches = [
@@ -308,6 +347,34 @@ internal sealed class BotwMapDocument
             !BotwMapSources.FindRoots(dump).Any(r => File.Exists(Path.Combine(r,"Pack","AocMainField.pack")))) return null;
         return BotwMapSources.InspectLoosePack(dump, Directory.GetParent(dlc)!.Parent!.FullName);
     }
+    internal sealed record ShrineTarget(string Mod, string Content, string DefaultRoot, string ResourcePrefix, IReadOnlyList<string> OverlayRoots)
+    {
+        internal string PathFor(BotwMapSource source)
+        {
+            // Keep existing mod resources in the active overlay layer. Otherwise
+            // an older loose override could hide the file the editor just saved.
+            string input = Path.GetFullPath(source.Path);
+            string root = OverlayRoots.FirstOrDefault(r => input.StartsWith(
+                Path.TrimEndingDirectorySeparator(r) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) ?? DefaultRoot;
+            return Path.GetFullPath(Path.Combine(root, source.Relative));
+        }
+    }
+    internal static ShrineTarget? CemuShrineTarget(string modFolder, string section)
+    {
+        if (!BotwMapSources.IsIndoor(section) || CemuMainFieldRoot(modFolder) is not {} dlc) return null;
+        string mod = Directory.GetParent(dlc)!.Parent!.FullName, content = Path.Combine(mod, "content");
+        // Retail uses one resource key per shrine layer, not the two MainField aliases.
+        bool addon = section == BotwMapSources.FinalTrial || (BotwMapSources.IsShrine(section) && string.CompareOrdinal(section, "Dungeon120") >= 0);
+        return new(mod, content, addon ? dlc : content, addon ? "Aoc/0010/" : "", BotwMapSources.ModRoots(mod));
+    }
+    internal void ExportCemuShrine(string modFolder, string dump)
+    {
+        var target = CemuShrineTarget(modFolder, Section) ?? throw new InvalidOperationException("Choose a Cemu graphic pack for shrine export.");
+        if (Sources.Any(s => (s.Relative != BotwMapSources.PlacementPath(Section, "Static") &&
+            s.Relative != BotwMapSources.PlacementPath(Section, "Dynamic")) || !Decode(s.Bytes).AsSpan().StartsWith("BY"u8)))
+            throw new InvalidOperationException("Expected Wii U shrine placements.");
+        WritePlacements(target.Mod, BotwMapSources.FindRoots(dump).Append(dump), true, shrine: target);
+    }
     internal void ExportCemuMainField(string modFolder, string dump, BotwMapSources.LoosePackPlan? confirmed = null, IReadOnlySet<uint>? previousHashes = null, IReadOnlyList<BotwMapActor>? previousActors = null)
     {
         var folder = CemuMainFieldRoot(modFolder) ?? throw new InvalidOperationException("Choose a Cemu graphic pack.");
@@ -325,7 +392,7 @@ internal sealed class BotwMapDocument
         }, previousHashes, previousActors);
     }
     internal void Export(string folder, IEnumerable<string>? protectedRoots = null) => WritePlacements(folder, protectedRoots, false);
-    private void WritePlacements(string folder, IEnumerable<string>? protectedRoots, bool modSave, Action? preparePack = null, IReadOnlySet<uint>? previousHashes = null, IReadOnlyList<BotwMapActor>? previousActors = null)
+    private void WritePlacements(string folder, IEnumerable<string>? protectedRoots, bool modSave, Action? preparePack = null, IReadOnlySet<uint>? previousHashes = null, IReadOnlyList<BotwMapActor>? previousActors = null, ShrineTarget? shrine = null)
     {
         folder = Path.GetFullPath(folder);
         var roots = (protectedRoots ?? []).Select(ResolveExportPath).ToArray();
@@ -336,7 +403,7 @@ internal sealed class BotwMapDocument
                 path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
         }
         if (Protected(folder)) throw new InvalidOperationException("Choose an export folder outside the game dump and source mod folders.");
-        var outputs = Sources.Select(s => (Source: s, Path: Path.GetFullPath(Path.Combine(folder, s.Relative)), Bytes: Serialize(s))).ToArray();
+        var outputs = Sources.Select(s => (Source: s, Path: shrine?.PathFor(s) ?? Path.GetFullPath(Path.Combine(folder, s.Relative)), Bytes: Serialize(s))).ToArray();
         foreach (var output in outputs)
         {
             if (!output.Path.StartsWith(folder.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
@@ -346,7 +413,18 @@ internal sealed class BotwMapDocument
         }
         var collision = new List<(string Path,byte[] Bytes)>();
         var budgets = new Dictionary<string,uint>();
-        string content=modSave ? Path.Combine(Directory.GetParent(folder)!.Parent!.FullName,"content") : folder;
+        void BudgetPlacement(string relative, byte[] bytes)
+        {
+            // Wii U mubin: 32-byte aligned uncompressed length, plus ResourceMgr
+            // (0xe4) and the placement resource (0x20). Yaz0 stores that length.
+            long length = bytes.AsSpan().StartsWith("Yaz0"u8)
+                ? BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(4)) : bytes.LongLength;
+            uint size = checked((uint)(((length + 31) & ~31L) + 0x104));
+            string rel = Path.ChangeExtension(relative, ".mubin").Replace('\\', '/');
+            budgets[(shrine?.ResourcePrefix ?? "") + rel] = size;
+            if (modSave && shrine == null) budgets["Aoc/0010/" + rel] = size;
+        }
+        string content=shrine?.Content ?? (modSave ? Path.Combine(Directory.GetParent(folder)!.Parent!.FullName,"content") : folder);
         BotwMapDocument? rebased=null;
         var snapshots = _collisionUndo.GetValueOrDefault(folder) ?? [];
         var newlyDeleted = new Dictionary<uint,BotwCompoundTiles.DeletedOwner>();
@@ -442,20 +520,18 @@ internal sealed class BotwMapDocument
             }
             if(routes.Count!=0)
             {
-                var effective=new BotwMapSources((modSave?BotwMapSources.ModRoots(Directory.GetParent(folder)!.Parent!.FullName):new[]{folder}).Prepend(folder).Concat(roots));
+                var effective=BotwMapSources.WithOverlay((modSave?BotwMapSources.ModRoots(Directory.GetParent(folder)!.Parent!.FullName):new[]{folder}).Prepend(folder), roots);
                 var layers=BotwSectionTransfer.Split(routes,outputs,effective,folder);
                 collision.AddRange(layers);
-                foreach(var f in layers)
-                {
-                    string rel=Path.GetRelativePath(folder,f.Path).Replace('\\','/').Replace(".smubin",".mubin");
-                    uint size=checked((uint)((Decode(f.Bytes).LongLength+31 & ~31L)+0x400));
-                    budgets[rel]=size;
-                    if(modSave) budgets["Aoc/0010/"+rel]=size;
-                }
+                foreach (var f in layers) BudgetPlacement(Path.GetRelativePath(folder, f.Path), f.Bytes);
                 rebased=new(Section,outputs.Select(o=>o.Source with {Bytes=o.Bytes}).ToArray());
             }
         }
-        if (modSave && NewMainFieldFlags(previousHashes) is { Count: > 0 } flags)
+        // Split may have replaced the source bytes. Use exactly what will be
+        // written, including a reopened mod whose table was never updated.
+        if (modSave || routes.Count != 0)
+            foreach (var o in outputs) BudgetPlacement(o.Source.Relative, o.Bytes);
+        if (modSave && shrine == null && NewMainFieldFlags(roots, folder, previousHashes) is { Count: > 0 } flags)
         {
             var companions = BotwPlacementFlags.Prepare(content, roots, flags);
             collision.AddRange(companions.Select(f=>(f.Path,f.Bytes)));

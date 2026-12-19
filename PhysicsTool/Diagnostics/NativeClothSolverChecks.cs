@@ -140,15 +140,12 @@ internal static class NativeClothSolverChecks
 
         var sampleSolver = new HkclPreviewSimulator(offsetContact);
         sampleSolver.SetInputBoneDeltas(new Dictionary<int, Matrix4x4> { [0] = Matrix4x4.Identity }); sampleSolver.Reset();
-        var inputs = new Dictionary<int, Matrix4x4> { [0] = target };
-        var methods = BindingFlags.Instance | BindingFlags.NonPublic;
-        var motions = (System.Collections.IDictionary)typeof(HkclPreviewSimulator).GetMethod("BuildColliderMotions", methods)!
-            .Invoke(sampleSolver, new object[] { inputs, Dt })!;
+        sampleSolver.SetInputBoneDeltas(new Dictionary<int, Matrix4x4> { [0] = target });
+        sampleSolver.PrepareInputFrame(Dt);
         foreach (var fraction in new[] { 0.25f, 0.5f, 0.75f, 1f })
         {
-            typeof(HkclPreviewSimulator).GetMethod("SampleInputPose", methods)!.Invoke(sampleSolver, new object[] { inputs, fraction });
-            var sampled = (ColliderPreviewShape)typeof(HkclPreviewSimulator).GetMethod("GetSubstepCollider", methods)!
-                .Invoke(sampleSolver, new object[] { offsetContact.Colliders[0], motions.Values.Cast<object>().Single(), fraction })!;
+            sampleSolver.SampleSubstep(fraction);
+            var sampled = sampleSolver.GetSubstepColliderSnapshot(0);
             Near(sampled.TransformOrigin!.Value, Vector3.Lerp(Vector3.UnitX, origin, fraction), "Collider origin followed a bone arc instead of linear native substeps.");
             var rotatedLocalPoint = Vector3.Transform(-Vector3.UnitX, Matrix4x4.CreateRotationY(angle * fraction));
             Near(sampled.Start - sampled.TransformOrigin.Value, rotatedLocalPoint, "Collider substeps altered the authored shape offset.");

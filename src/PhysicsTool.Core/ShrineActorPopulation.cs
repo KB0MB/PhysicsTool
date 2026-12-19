@@ -12,7 +12,7 @@ internal sealed partial class ShrinePlacementEditor
 
     internal IReadOnlyList<string> AdditionSources => _sources.Keys.Where(p =>
         Path.GetFullPath(p).Equals(Path.GetFullPath(_original.Model.SourcePath), StringComparison.OrdinalIgnoreCase) ||
-        Path.GetFullPath(p).Equals(ShrineSceneCatalog.Companion(Path.GetFullPath(_original.Model.SourcePath)), StringComparison.OrdinalIgnoreCase))
+        Path.GetFullPath(p).Equals(ShrineSceneCatalog.Companion(Path.GetFullPath(_original.Model.SourcePath),_original.Overlay), StringComparison.OrdinalIgnoreCase))
         .Order(StringComparer.OrdinalIgnoreCase).ToArray();
 
     internal int AddActor(string name, string source, Vector3 position, VisualModelData model)
@@ -31,7 +31,8 @@ internal sealed partial class ShrinePlacementEditor
         uint srt; do { srt = BitConverter.ToUInt32(RandomNumberGenerator.GetBytes(4)); } while (srt == 0 || !used.Add(srt));
         int key = _nextKey++;
         var actor = new ShrineActor(key, name, "", hash, position, Vector3.Zero, Vector3.One, 0, 0, 0, "", [], [])
-        { SourceScene = source, SourceIndex = -1, LocalPosition = position, WorldTransform = Matrix4x4.CreateTranslation(position) };
+        { SourceScene = source, SourceIndex = -1, LocalPosition = position, WorldTransform = Matrix4x4.CreateTranslation(position),
+          Chest = name.StartsWith("TBox_", StringComparison.Ordinal) ? new("", "") : null };
         Commit(_state with { Additions = new(_state.Additions) { [key] = new(actor, srt, model) } });
         return Array.IndexOf(_keys, key);
     }
@@ -61,6 +62,10 @@ internal sealed partial class ShrinePlacementEditor
             if (actor.GroupId != 0 || actor.GroupGuid != 0)
                 return "This actor belongs to a GroundControl group. Group duplication/deletion is not supported yet.";
             ulong collisionId = actor.PlacementId != 0 ? actor.PlacementId : actor.Hash;
+            // A transform keeps the identifier. Removing or cloning a BPHSC
+            // placeholder would still require rewriting the link table.
+            if (!PlacementOnly && !UpdatesCompound && HasFieldEntry(actor))
+                return "This actor has a collision file entry. Only its transform can be edited without rebuilding that file.";
             var link = _original.Compound?.ActorLinks.SingleOrDefault(l => l.Hash == collisionId);
             if (link != null && (link.BodyIndex != 0 || link.GroupId != 0))
                 return "This actor belongs to a moving collision group. Group duplication/deletion is not supported yet.";
@@ -107,7 +112,7 @@ internal sealed partial class ShrinePlacementEditor
     {
         var selected = indices.Distinct().ToArray(); if (selected.Length == 0) return [];
         foreach (int index in selected) if (PopulationRestriction(index, false) is { } reason) throw new NotSupportedException(reason);
-        var next = _state with { Copies = new(_state.Copies), Transforms = new(_state.Transforms), Additions = new(_state.Additions) };
+        var next = _state with { Copies = new(_state.Copies), Transforms = new(_state.Transforms), Additions = new(_state.Additions), Chests = new(_state.Chests) };
         var used = Scene.Actors.SelectMany(a => new[] { a.Hash, a.PlacementId }).Concat(_original.Compound?.ActorLinks.Select(l => l.Hash) ?? []).ToHashSet();
         // Avoid every ID present in loaded scene metadata, not just visible actors.
         foreach (var bytes in _sources.Values) CollectIds(Byml.FromBinary(bytes), used);
@@ -123,6 +128,7 @@ internal sealed partial class ShrinePlacementEditor
             if (_state.Additions.TryGetValue(_keys[index], out var addition))
             {
                 int addedKey = _nextKey++;
+                if (Scene.Actors[index].Chest is { } contents) next.Chests[addedKey] = contents;
                 uint addedSrt; do { addedSrt = BitConverter.ToUInt32(RandomNumberGenerator.GetBytes(4)); } while (addedSrt == 0 || !used.Add(addedSrt));
                 next.Additions[addedKey] = addition with { Actor = addition.Actor with { Index = addedKey, Hash = NewId() }, SrtHash = addedSrt };
                 next.Transforms[addedKey] = ShrineTransform.Local(Scene.Actors[index]); added.Add(addedKey); continue;
@@ -132,6 +138,7 @@ internal sealed partial class ShrinePlacementEditor
             uint srt;
             do { srt = BitConverter.ToUInt32(RandomNumberGenerator.GetBytes(4)); } while (srt == 0 || !used.Add(srt));
             int key = _nextKey++;
+            if (actor.Chest is { } chest) next.Chests[key] = chest;
             next.Copies.Add(key, new(original, hash, placement, srt)); next.Transforms.Add(key, ShrineTransform.Local(actor)); added.Add(key);
         }
         Commit(next);

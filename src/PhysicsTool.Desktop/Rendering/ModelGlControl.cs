@@ -32,6 +32,8 @@ public sealed class ModelGlControl : OpenGlControlBase
     internal float Brightness { get; set; } = 3;
     internal BotwLightingEnvironment? LightingEnvironment { get; set; }
     internal bool CastShadows { get; set; }
+    internal bool TintSceneActors { get; set; }
+    internal bool StageSceneUploads { get; init; }
     internal bool FieldEnvironment { get; set; }
     private bool _performanceMode;
     internal bool PerformanceMode
@@ -46,15 +48,36 @@ public sealed class ModelGlControl : OpenGlControlBase
         }
     }
     internal bool ShowSky { get; set; } = true;
+    internal PhysicsTool.Core.TotkSkyAssets? TotkSky { get; set; }
+    internal PhysicsTool.Core.BotwPtcl.Instance[]? BotwParticles
+    {
+        get;
+        set
+        {
+            field = value;
+            if (value is { Length: > 0 } && IsLoaded) _frameTimer.Start();
+        }
+    }
+    private readonly System.Diagnostics.Stopwatch _particleClock = System.Diagnostics.Stopwatch.StartNew();
+    internal float? BotwParticleTimeOverride { get; set; }
     internal HKCLTool.VisualModelTexture? SunTexture { get; set; }
     internal float? FieldTimeOverride { get; set; }
-    internal Action<double>? SampleMaterials { get; set; }
+    internal bool ForestAffected { get; set; }
+    internal float? PoolTime { get; set; }
+    private Action<double>? _sampleMaterials;
+    private readonly System.Diagnostics.Stopwatch _materialClock = new();
+    internal Action<double>? SampleMaterials
+    {
+        get => _sampleMaterials;
+        set { _sampleMaterials=value; PoolTime=null; _materialClock.Restart(); }
+    }
     private TaskCompletionSource? _mapPreparation;
     private IProgress<string>? _preparationProgress;
     internal bool PreparingMap => _mapPreparation != null;
     internal int PreparedMeshes => _renderer?.PreparedMeshes ?? 0;
     internal int CompiledMapVariants => _renderer?.CompiledMapVariants ?? 0;
     internal long MeshUploadCount => _renderer?.MeshUploadCount ?? 0;
+    internal int FieldShadowPasses => _renderer?.FieldShadowPasses ?? 0;
     internal long MeshReleaseCount => _renderer?.MeshReleaseCount ?? 0;
     internal long TextureUploadCount => _renderer?.TextureUploadCount ?? 0;
     internal Task PrepareMapAsync(IProgress<string> progress, CancellationToken cancellation) => WaitForMapFrameAsync(progress, cancellation);
@@ -63,6 +86,7 @@ public sealed class ModelGlControl : OpenGlControlBase
     {
         // This is a frame-completion waiter only. It never sets the renderer's
         // upload/warm-up flags, so placement updates retain the incremental path.
+        if (_failed) throw new InvalidOperationException(Failure ?? "Model renderer failed.");
         _mapPreparation?.TrySetCanceled();
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _mapPreparation = completion; _preparationProgress = progress;
@@ -76,6 +100,11 @@ public sealed class ModelGlControl : OpenGlControlBase
     internal float ProjectionZoom { get; set; } = 1;
     internal int? CaptureResolution { get; set; }
     internal int LastVisibleMeshes => _renderer?.LastVisibleMeshes ?? 0;
+    internal int LastSavedDraws => _renderer?.LastSavedDraws ?? 0;
+    internal int LastLodMeshes => _renderer?.LastLodMeshes ?? 0;
+    internal bool HasReducedSelectedMesh => _renderer?.HasReducedSelectedMesh == true;
+    internal int LastBatches => _renderer?.LastBatches ?? 0;
+    internal long LastLodSavings => _renderer?.LastLodSavings ?? 0;
     internal int LastMaterialUpdates => _renderer?.LastMaterialUpdates ?? 0;
     internal double LastRenderMilliseconds { get; private set; }
     internal long RenderedFrames { get; private set; }
@@ -86,8 +115,10 @@ public sealed class ModelGlControl : OpenGlControlBase
         view.CameraChanged += () => { _framePending = true; if (!_frameTimer.IsEnabled) _frameTimer.Start(); };
         _frameTimer.Tick += (_, _) =>
         {
-            bool water = IsEffectivelyVisible && (!PerformanceMode && (_renderer?.HasVisibleWater == true || SampleMaterials != null || _view.Model?.SampleMapPose != null) || PreparingMap || _renderer?.IsPreparing == true);
-            if (!_framePending && !water) { _frameTimer.Stop(); return; }
+            bool animated = IsEffectivelyVisible && (!PerformanceMode && (_renderer?.HasVisibleWater == true ||
+                BotwParticles is { Length:>0 } || SampleMaterials != null || _view.Model?.SampleMapPose != null) ||
+                PreparingMap || _renderer?.IsPreparing == true);
+            if (!_framePending && !animated) { _frameTimer.Stop(); return; }
             _framePending = false;
             RequestNextFrameRendering();
         };
@@ -120,13 +151,19 @@ public sealed class ModelGlControl : OpenGlControlBase
                 _renderer.Dispose();
                 _renderer = new ModelGlRenderer(_gl, gl.Version?.Contains("OpenGL ES", StringComparison.Ordinal) == true) { PerformanceMode = PerformanceMode };
             }
-            _renderer.FieldTimeOverride=FieldTimeOverride;
             _renderer.FieldEnvironment=FieldEnvironment;
-            _renderer.SelectedActors=FieldEnvironment ? _view.Selected : null;
+            _renderer.StageSceneUploads=StageSceneUploads;
+            _renderer.HighlightedEdges=_view.HighlightedEdges;
+            _renderer.SelectedActors=FieldEnvironment || TintSceneActors ? _view.Selected : null;
             _renderer.EmissionIntensity=EmissionIntensity;
             _renderer.ShowSky=ShowSky;
+            _renderer.TotkSky=TotkSky;
+            _renderer.BotwParticles=PerformanceMode ? null : BotwParticles;
+            _renderer.ParticleTime=BotwParticleTimeOverride ?? FieldTimeOverride ?? (float)_particleClock.Elapsed.TotalSeconds;
             _renderer.SunTexture=SunTexture;
-            if (!PerformanceMode) SampleMaterials?.Invoke(FieldTimeOverride ?? System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency % 4096);
+            if (!PerformanceMode) SampleMaterials?.Invoke(FieldTimeOverride ?? _materialClock.Elapsed.TotalSeconds);
+            _renderer.FieldTimeOverride=FieldTimeOverride ?? PoolTime;
+            _renderer.ForestAffected=ForestAffected;
             void Draw(int w, int h, bool transparent) => _renderer.Draw(_view.Model, _view.HiddenMeshes, camera,
                 FixedViewDirection ?? _view.ViewDirection, w, h, transparent || _view.FlyNavigation ? null : _view.GridLines,
                 transparent ? System.Numerics.Vector3.Zero : new System.Numerics.Vector3(background.R / 255f, background.G / 255f, background.B / 255f),

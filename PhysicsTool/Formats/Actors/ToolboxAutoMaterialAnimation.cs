@@ -15,7 +15,9 @@ internal sealed class ToolboxAutoMaterialAnimation
     {
         public float Sample(double frame)
         {
-            if (frame >= Start && frame <= End) return Keys.Sample(frame);
+            // The final quantized key can differ from first + delta by a full
+            // quantization step. Sample repeated ranges as [Start, End).
+            if (frame >= Start && frame < End) return Keys.Sample(frame);
             var mode = frame < Start ? Pre : Post;
             double span = (double)End - Start;
             if (span <= 0 || mode == Wrap.Clamp) return Keys.Sample(frame < Start ? Start : End);
@@ -28,7 +30,8 @@ internal sealed class ToolboxAutoMaterialAnimation
     private sealed record Channel(int Component, float Constant, MaterialCurve? Curve);
     private sealed record Track(double Length, bool Loop, Channel[] Channels, double? FixedFrame);
     private sealed record Parameter(string Material, string Name, bool TexSrt, float[] Base, List<Track> Tracks);
-    private sealed record Binding(Parameter Parameter, Dictionary<string, float[]> Parameters, float[] Values);
+    private sealed record Binding(Parameter Parameter, Dictionary<string, float[]> Parameters, float[] Values,
+        TotkPreviewMaterial? Preview, int[] SrtSlots);
     private readonly List<Parameter> _parameters = new();
     private readonly List<Binding> _bindings = new();
     private readonly List<(string Name, VisualModelMesh Mesh)> _meshes = new();
@@ -176,8 +179,28 @@ internal sealed class ToolboxAutoMaterialAnimation
     {
         var parameters = mesh.Material.Totk is { Native: true } totk ? totk.Parameters : mesh.Material.Botw?.Parameters;
         if (parameters == null) return;
+        // The stripped splash skirt shares the animated splash's B-albedo layer.
+        string? flowMaterial = name switch { "Mt_WaterFallBottom_C" => "Mt_WaterFallBottom_A", "Mt_WaterFall_M_C" => "Mt_WaterFall_M_B", _ => null };
+        if (flowMaterial != null && mesh.Material.Totk is {} foam &&
+            foam.Integers.GetValueOrDefault("totkFoamProxy") == 1 &&
+            _parameters.FirstOrDefault(p => p.Material == flowMaterial && p.Name == "p_tex_srt1" && p.TexSrt) is {} flow)
+        {
+            var scratch = new Dictionary<string,float[]> { [flow.Name] = new float[8] };
+            _bindings.Add(new(flow,scratch,(float[])flow.Base.Clone(),foam,[0]));
+        }
         foreach (var parameter in _parameters.Where(p => p.Material == name && p.Tracks.Count > 0 && parameters.ContainsKey(p.Name)))
-            _bindings.Add(new(parameter, parameters, (float[])parameter.Base.Clone()));
+        {
+            var preview=mesh.Material.Totk;
+            var slots=preview==null || !parameter.TexSrt ? [] : Enumerable.Range(0,8).Where(i=>{
+                int uv=ToolboxTotkMaterial.Coordinate(preview.Options.GetValueOrDefault($"o_texture{i}_texcoord",0));
+                long index=preview.Options.GetValueOrDefault($"o_texcoord{uv}_srt",-1);
+                return index>=0 && (parameter.Name==$"p_tex_srt{index}" || parameter.Name==$"tex_srt{index}" || parameter.Name==$"texsrt{index}");
+            }).ToArray();
+            if (preview?.Integers.GetValueOrDefault("totkLava") > 0 &&
+                parameter.Tracks.Any(t => t.FixedFrame == null && t.Channels.Any(c => c.Component is 4 or 5 && c.Curve != null)))
+                foreach (int slot in slots) preview.Integers["totkLavaTracks"] |= 1 << slot;
+            _bindings.Add(new(parameter, parameters, (float[])parameter.Base.Clone(),preview,slots));
+        }
     }
 
     internal void Sample(double seconds)
@@ -189,15 +212,48 @@ internal sealed class ToolboxAutoMaterialAnimation
             parameter.Base.CopyTo(values, 0);
             foreach (var track in parameter.Tracks)
             {
-                double frame = track.FixedFrame ?? seconds * ToolboxActorAnimation.BaseFramesPerSecond;
-                frame = track.FixedFrame == null && track.Loop ? frame % track.Length : Math.Clamp(frame, 0, track.Length);
-                foreach (var channel in track.Channels) values[channel.Component] = channel.Curve?.Sample(frame) ?? channel.Constant;
+                double elapsed = track.FixedFrame ?? seconds * ToolboxActorAnimation.BaseFramesPerSecond;
+                bool looping = track.FixedFrame == null && track.Loop;
+                double frame = looping ? elapsed % track.Length : Math.Clamp(elapsed, 0, track.Length);
+                foreach (var channel in track.Channels)
+                {
+                    // A relative UV curve accumulates displacement on its own clock.
+                    // Restarting it with the clip drops fractional turns of the texture.
+                    float value = channel.Curve?.Sample(frame) ?? channel.Constant;
+                    if (looping && elapsed >= track.Length && _document.IsSwitch && parameter.TexSrt &&
+                        channel.Component is 4 or 5 && channel.Curve is { Post: Wrap.RelativeRepeat, Start: 0, End: > 0 } curve &&
+                        curve.End < track.Length && track.Length % curve.End == 0 && values[3] == 0)
+                    {
+                        float scale = values[channel.Component - 3];
+                        double turns = curve.Delta * (track.Length / curve.End) * scale;
+                        double residual = turns - Math.Round(turns);
+                        // Ignore BFRES quantization noise around a complete turn.
+                        if (scale != 0 && Math.Abs(residual) > .001)
+                            value += (float)((Math.Floor(elapsed / track.Length) * residual % 1.0) / scale);
+                    }
+                    values[channel.Component] = value;
+                }
             }
             if (!values.All(float.IsFinite)) continue;
             var destination = binding.Parameters[parameter.Name];
             if (parameter.TexSrt)
                 BotwPreviewMaterial.TextureMatrix((uint)values[0], values[1], values[2], values[3], values[4], values[5]).CopyTo(destination, 0);
             else values.CopyTo(destination, 0);
+            if(binding.Preview is {} preview)
+            {
+                if(binding.SrtSlots.Length>0)
+                {
+                    var srt=new System.Numerics.Vector4(values[1],values[2],destination[4],destination[5]);
+                    float angle=(uint)values[0]==2 ? -values[3] : values[3];
+                    foreach(int slot in binding.SrtSlots) {
+                        preview.Vectors[$"totkTextureSrt{slot}"]=srt; preview.Scalars[$"totkTextureRotation{slot}"]=angle;
+                    }
+                }
+                else if(!parameter.TexSrt && values.Length>=4 && preview.Vectors.ContainsKey(parameter.Name))
+                    preview.Vectors[parameter.Name]=new(values[0],values[1],values[2],values[3]);
+                else if(!parameter.TexSrt && values.Length==1 && preview.Scalars.ContainsKey(parameter.Name))
+                    preview.Scalars[parameter.Name]=values[0];
+            }
         }
     }
 }

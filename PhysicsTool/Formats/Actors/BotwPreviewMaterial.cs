@@ -63,7 +63,7 @@ public sealed class BotwPreviewMaterial
             options = Enumerable.Range(0, a.ShaderOptions.Count).ToDictionary(a.ShaderOptionDict.GetKey, i => a.ShaderOptions[i]);
             samplers = Enumerable.Range(0, a.SamplerAssigns.Count).ToDictionary(a.SamplerAssignDict.GetKey, i => a.SamplerAssigns[i]);
             attributes = Enumerable.Range(0, a.AttribAssigns.Count).ToDictionary(a.AttribAssignDict.GetKey, i => a.AttribAssigns[i]);
-            refs = switchMaterial.TextureRefs.ToArray(); physical = Enumerable.Range(0, switchMaterial.SamplerDict.Count).Select(switchMaterial.SamplerDict.GetKey).ToArray();
+            refs = switchMaterial.TextureRefs?.ToArray() ?? []; physical = Enumerable.Range(0, switchMaterial.SamplerDict.Count).Select(switchMaterial.SamplerDict.GetKey).ToArray();
         }
         else
         {

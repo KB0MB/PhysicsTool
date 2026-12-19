@@ -17,8 +17,24 @@ internal static class ToolboxActorTexture
             format = format, tileMode = tileMode, swizzle = swizzle, data = data, numMips = 1, numArray = 1 };
         byte[] raw;
         lock (Gx2Gate) raw = GX2.Decode(surface, 0, 0);
+        if (format == 0x01)
+        {
+            // R8 effect masks use the same luminance/alpha mapping as BC4.
+            var mask = DecodeSurface(raw, width, height, new(null, 1, 1));
+            for (int i = 0; i < mask.Length; i += 4)
+                mask[i + 1] = mask[i + 2] = mask[i + 3] = mask[i];
+            return Texture(name, width, height, mask, "UNORM");
+        }
+        if (format == 0x235) return EffectNormal(name,width,height,raw);
+        if (format == 0x31) return Texture(name,width,height,
+            DecodeSurface(raw,width,height,new(CompressionFormat.Bc1WithAlpha,8,4)),"UNORM");
+        if (format == 0x1A) return Texture(name,width,height,
+            DecodeSurface(raw,width,height,new(null,4,1)),"UNORM");
+        if (format is 0x33 or 0x433)
+            return Texture(name, width, height, DecodeSurface(raw, width, height, new(CompressionFormat.Bc3, 16, 4)),
+                format == 0x433 ? "SRGB" : "UNORM");
         var compression = format switch { 0x34 => CompressionFormat.Bc4, 0x35 => CompressionFormat.Bc5,
-            _ => throw new NotSupportedException("Unsupported native arrow effect texture format.") };
+            _ => throw new NotSupportedException($"Unsupported GX2 effect texture format 0x{format:X}.") };
         var pixels = DecodeSurface(raw, width, height, new(compression, format == 0x34 ? 8 : 16, 4));
         // Native effect channel selectors: BC5 is luminance/alpha, BC4 is alpha.
         for (int i = 0; i < pixels.Length; i += 4)
@@ -28,6 +44,29 @@ internal static class ToolboxActorTexture
         }
         return Texture(name, width, height, pixels, "UNORM");
     }
+    internal static VisualModelTexture DecodeEffectSurface(NxTexture tex)
+    {
+        if (tex.Format.ToString() != "BC5_SNORM") return Decode(tex);
+        int w=checked((int)tex.Width), h=checked((int)tex.Height);
+        Validate(w,h);
+        var raw=Deswizzle(tex.TextureData[0][0],(w+3)/4,(h+3)/4,16,(int)tex.TileMode,(int)tex.BlockHeightLog2);
+        return EffectNormal(tex.Name,w,h,raw);
+    }
+
+    private static VisualModelTexture EffectNormal(string name,int w,int h,byte[] raw)
+    {
+        // Each BC5 channel is a BC4 block. Bias only the two signed endpoints;
+        // the selector bits and interpolation order are the same for UNORM.
+        int length=checked(((w+3)/4)*((h+3)/4)*16);
+        if (raw.Length<length) throw new InvalidDataException("Truncated effect normal map.");
+        for (int i=0;i<length;i+=8)
+        {
+            raw[i]^=128;
+            raw[i+1]^=128;
+        }
+        return Texture(name,w,h,DecodeSurface(raw,w,h,new(CompressionFormat.Bc5,16,4)),"UNORM");
+    }
+
     internal static GX2.GX2Surface EncodeIconSurface(byte[] rgba, WiiTexture template, int width, int height)
     {
         lock (Gx2Gate)

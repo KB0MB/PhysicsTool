@@ -10,22 +10,25 @@ namespace PhysicsTool.Core;
 internal static class BotwPlacementFlags
 {
     internal sealed record Output(string Path, byte[] Bytes);
+    internal readonly record struct Flag(int Reset, bool ShopStock = false);
     private const string Game = "GameData/gamedata.ssarc", Save = "GameData/savedataformat.ssarc";
     private static int Hash(string name) => unchecked((int)BotwAampWriter.Crc32(name));
     private static int Id(Byml row) => row.GetMap()["HashValue"].GetInt();
-    private static Byml Row(string name, int reset, bool definition)
+    private static Byml Row(string name, Flag flag, bool definition)
     {
         var map = new Dictionary<string, Byml> { ["DataName"] = new(name), ["HashValue"] = new(Hash(name)) };
         if (definition)
         {
-            map["DeleteRev"] = new(-1); map["InitValue"] = new(0); map["ResetType"] = new(reset);
-            foreach (string k in new[] { "IsSave", "MaxValue", "IsProgramReadable", "IsProgramWritable" }) map[k] = new(true);
-            foreach (string k in new[] { "IsEventAssociated", "IsOneTrigger", "MinValue" }) map[k] = new(false);
+            map["DeleteRev"] = new(-1); map["InitValue"] = new(0); map["ResetType"] = new(flag.Reset);
+            map["MinValue"] = flag.ShopStock ? new Byml(0) : new Byml(false);
+            map["MaxValue"] = flag.ShopStock ? new Byml(65535) : new Byml(true);
+            foreach (string k in new[] { "IsSave", "IsProgramReadable", "IsProgramWritable" }) map[k] = new(true);
+            foreach (string k in new[] { "IsEventAssociated", "IsOneTrigger" }) map[k] = new(false);
         }
         return new(map);
     }
 
-    internal static List<Output> Prepare(string content, string[] roots, Dictionary<string, int> flags)
+    internal static List<Output> Prepare(string content, string[] roots, Dictionary<string, Flag> flags)
     {
         const string pack = "Pack/Bootup.pack", table = "System/Resource/ResourceSizeTable.product.srsizetable";
         byte[] Effective(string file)
@@ -41,7 +44,13 @@ internal static class BotwPlacementFlags
         {
             var entry = archive.Entries.Single(e => e.Name == name);
             var data = BotwMapDocument.Decode(archive.Read(entry).ToArray());
-            var edited = UpdateTable(data, flags, name == Game);
+            byte[]? edited = null;
+            if (name == Game)
+            {
+                foreach (var group in flags.GroupBy(p => p.Value.ShopStock))
+                    edited = UpdateTable(edited ?? data, group.ToDictionary(), true, group.Key) ?? edited;
+            }
+            else edited = UpdateTable(data, flags, false);
             if (edited == null) continue;
             changes[name] = BotwYaz0.Encode(edited);
             budgets[name.Replace(".ssarc", ".sarc")] = checked((uint)((edited.Length + 31L & ~31L) + 0x400 + 16L * BotwSarcArchive.Parse(edited).Entries.Count));
@@ -55,8 +64,9 @@ internal static class BotwPlacementFlags
     }
 
     private sealed record Chunk(string Name, Byml Root, List<Byml> Rows, ushort Version);
-    private static byte[]? UpdateTable(byte[] data, Dictionary<string, int> flags, bool definition)
+    private static byte[]? UpdateTable(byte[] data, Dictionary<string, Flag> flags, bool definition, bool stock = false)
     {
+        string prefix = stock ? "/s32_data_" : "/revival_bool_data_";
         var archive = BotwSarcArchive.Parse(data);
         var wanted = flags.Keys.ToDictionary(Hash);
         var missing = new HashSet<string>(flags.Keys, StringComparer.Ordinal);
@@ -69,7 +79,7 @@ internal static class BotwPlacementFlags
             var root = Byml.FromBinary(bytes);
             var map = root.GetMap();
             var rows = definition ? map.Values.Single().GetArray() : map["file_list"].GetArray()[1].GetArray();
-            bool target = definition ? e.Name.StartsWith("/revival_bool_data_", StringComparison.Ordinal) :
+            bool target = definition ? e.Name.StartsWith(prefix, StringComparison.Ordinal) :
                 map["file_list"].GetArray()[0].GetMap()["file_name"].GetString() == "game_data.sav";
             foreach (var row in rows)
             {
@@ -100,9 +110,9 @@ internal static class BotwPlacementFlags
             var c = chunks[Math.Min(i, chunks.Count - 1)];
             var rows = all.Skip(i * capacity).Take(capacity).ToList();
             if (!fresh && (definition || extra == 0) && rows.Select(Id).SequenceEqual(c.Rows.Select(Id))) continue;
-            if (definition) c.Root.GetMap()["bool_data"] = new(rows);
+            if (definition) c.Root.GetMap()[stock ? "s32_data" : "bool_data"] = new(rows);
             else { c.Root.GetMap()["file_list"].GetArray()[1] = new(rows); if (extra > 0) Count(c.Root); }
-            var name = fresh ? definition ? $"/revival_bool_data_{next++}.bgdata" : $"/saveformat_{next++}.bgsvdata" : c.Name;
+            var name = fresh ? definition ? $"{prefix}{next++}.bgdata" : $"/saveformat_{next++}.bgsvdata" : c.Name;
             changes[name] = c.Root.ToBinary(Endianness.Big, c.Version);
         }
         if (!definition && extra > 0)
@@ -111,6 +121,9 @@ internal static class BotwPlacementFlags
     }
 
     internal static bool RaiseBudgets(byte[] data, Dictionary<string, uint> budgets)
+        => RaiseBudgets(ref data,budgets,false);
+
+    internal static bool RaiseBudgets(ref byte[] data, Dictionary<string, uint> budgets,bool allowNew)
     {
         if (!data.AsSpan().StartsWith("RSTB"u8)) throw new InvalidDataException("Invalid Wii U resource size table.");
         int count = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(4)), names = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(8));
@@ -128,7 +141,19 @@ internal static class BotwPlacementFlags
             uint key = unchecked((uint)Hash(name));
             for (int i = 0; at < 0 && i < count; i++)
                 if (BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(12 + 8 * i)) == key) at = 16 + 8 * i;
-            if (at < 0) throw new InvalidDataException("Missing Wii U resource size entry: " + name);
+            if (at < 0)
+            {
+                if (!allowNew) throw new InvalidDataException("Missing Wii U resource size entry: " + name);
+                int insert=12;
+                while(insert<12+8*count && BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(insert))<key) insert+=8;
+                var expanded=new byte[checked(data.Length+8)];
+                data.AsSpan(0,insert).CopyTo(expanded);
+                data.AsSpan(insert).CopyTo(expanded.AsSpan(insert+8));
+                BinaryPrimitives.WriteInt32BigEndian(expanded.AsSpan(4),++count);
+                BinaryPrimitives.WriteUInt32BigEndian(expanded.AsSpan(insert),key);
+                BinaryPrimitives.WriteUInt32BigEndian(expanded.AsSpan(insert+4),size);
+                data=expanded; changed=true; continue;
+            }
             if (BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(at)) >= size) continue;
             BinaryPrimitives.WriteUInt32BigEndian(data.AsSpan(at), size); changed = true;
         }
@@ -136,7 +161,7 @@ internal static class BotwPlacementFlags
     }
 
     // Keep stock SARC metadata and payload alignment; new named entries are needed only at shard boundaries.
-    private static byte[] Repack(byte[] data, Dictionary<string, byte[]> changes)
+    internal static byte[] Repack(byte[] data, Dictionary<string, byte[]> changes)
     {
         var arc = BotwSarcArchive.Parse(data);
         if (arc.LittleEndian || !data.AsSpan().StartsWith("SARC"u8)) throw new InvalidDataException("Expected a Wii U SARC.");
@@ -152,18 +177,19 @@ internal static class BotwPlacementFlags
         using var strings = new MemoryStream();
         strings.Write(data.AsSpan(names, start - names));
         var nodes = new List<(string Name, uint Hash, uint Attr, int Alignment)>();
+        static int MinimumAlignment(string key) => key.EndsWith(".hkrb",StringComparison.OrdinalIgnoreCase) ? 16 : 4;
         foreach (var (e, i) in arc.Entries.Select((e,i) => (e,i)))
         {
             int p = table + i * 16;
             nodes.Add((e.Name, BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p)), BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(p+4)),
-                Math.Clamp(e.Offset & -e.Offset, 4, 0x10000)));
+                Math.Clamp(e.Offset & -e.Offset, MinimumAlignment(e.Name), 0x10000)));
         }
         foreach (var key in keys.Where(k => !entries.ContainsKey(k)))
         {
             while (strings.Position % 4 != 0) strings.WriteByte(0);
             uint index = checked((uint)strings.Position / 4);
             var bytes = Encoding.UTF8.GetBytes(key);
-            nodes.Add((key, bytes.Aggregate(0u, (h,b) => unchecked(h * multiplier + b)), 0x1000000u | index, 4));
+            nodes.Add((key, bytes.Aggregate(0u, (h,b) => unchecked(h * multiplier + b)), 0x1000000u | index, MinimumAlignment(key)));
             strings.Write(bytes); strings.WriteByte(0);
         }
         while (strings.Position % 4 != 0) strings.WriteByte(0);

@@ -9,6 +9,26 @@ internal sealed record CollisionPreview(IReadOnlyList<BotwCollisionMesh> Meshes,
 
 internal static class CollisionWorkflow
 {
+    internal static IReadOnlyList<BotwCollisionMesh> GenerateModel(IReadOnlyList<BotwCollisionMesh> meshes,bool precise)
+    {
+        if (meshes.Count==0) throw new InvalidDataException("The selected model has no collision triangles.");
+        if (precise) return meshes;
+        var lo=new Vector3(float.MaxValue); var hi=new Vector3(float.MinValue);
+        foreach(var m in meshes)
+            foreach(int i in m.Indices)
+            {
+                var v=m.Vertices[i];
+                if(!TotkPolytopeBuilder.Finite(v)) throw new InvalidDataException("Invalid model bounds.");
+                lo=Vector3.Min(lo,v); hi=Vector3.Max(hi,v);
+            }
+        if(lo.X>hi.X) throw new InvalidDataException("The selected model has no collision triangles.");
+        // Give flat model parts a solid box too.
+        hi=Vector3.Max(hi,lo+new Vector3(.001f));
+        Vector3[] corners=Enumerable.Range(0,8).Select(i=>new Vector3((i&1)==0?lo.X:hi.X,(i&2)==0?lo.Y:hi.Y,(i&4)==0?lo.Z:hi.Z)).ToArray();
+        return [new BotwCollisionMesh { Name="Bounding box", Material=meshes[0].Material, Vertices=corners,
+            Indices=[0,2,1,1,2,3,4,5,6,5,7,6,0,4,2,2,4,6,1,3,5,5,3,7,0,1,4,4,1,5,2,6,3,3,6,7] }];
+    }
+
     internal static IReadOnlyList<BotwCollisionMesh> Snapshot(IEnumerable<BotwCollisionMesh> meshes) => meshes.Select(m => new BotwCollisionMesh
     { Name = m.Name, Material = m.Material, Included = m.Included, Vertices = m.Vertices.ToArray(), Indices = m.Indices.ToArray() }).ToArray();
 

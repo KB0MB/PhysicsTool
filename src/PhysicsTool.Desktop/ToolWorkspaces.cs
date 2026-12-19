@@ -7,18 +7,15 @@ namespace PhysicsTool.Desktop;
 public sealed partial class MainWindow
 {
     private Control _mainContent = null!;
-    private CollisionView? _collisionView;
     private BphscView? _bphscView;
     private ShrineSceneView? _shrineView;
     private BotwMapView? _botwMapView;
     private IconToolView? _iconView;
     private BphysicsView? _bphysicsView;
     internal BphysicsView? BphysicsWorkspace => _bphysicsView;
-    private Func<Task>? _compoundBack;
     private bool _confirmingClose;
     internal bool IsToolWorkspaceVisible => !ReferenceEquals(Content, _mainContent);
-    private bool ToolWorkspaceBusy => _collisionView?.Busy == true || _bphscView?.Busy == true || _shrineView?.Busy == true || _botwMapView?.Busy == true || _iconView?.Busy == true;
-    internal CollisionView? CollisionWorkspace => _collisionView;
+    private bool ToolWorkspaceBusy => _bphscView?.Busy == true || _shrineView?.Busy == true || _botwMapView?.Busy == true || _iconView?.Busy == true;
 
     private void ShowBphysics(string path)
     {
@@ -33,33 +30,29 @@ public sealed partial class MainWindow
         });
     }
 
-    internal void ShowCollision(bool graphics = true)
-    {
-        PauseEditorAnimation(); _actorPlaying = false; StopSimulation();
-        _collisionView ??= new CollisionView(graphics, _actorScene?.Resources.SourcePath, _actorScene?.Resources.SourceEntry)
-        { OpenStaticCompound = path => { _compoundBack = null; return ShowStaticCompoundAsync(path); } };
-        _collisionView.SetActorSource(_actorScene?.Resources.SourcePath, _actorScene?.Resources.SourceEntry);
-        ShowToolWorkspace(_collisionView, "Collision", () => { Content = _mainContent; return Task.CompletedTask; });
-    }
-
     internal async Task ShowStaticCompoundAsync(string? path)
     {
         if (path != null && _bphscView != null && string.Equals(Path.GetFullPath(path), Path.GetFullPath(_bphscView.SourcePath.Length == 0 ? "." : _bphscView.SourcePath), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) path = null;
         if (path != null && _bphscView != null && !await _bphscView.CanCloseAsync()) return;
         _bphscView ??= new BphscView(this);
         if (path != null) await _bphscView.LoadPathAsync(path);
-        ShowToolWorkspace(_bphscView, "Static compound (BPHSC)", _compoundBack ?? (() => { ShowCollision(ModelSurface != null); return Task.CompletedTask; }));
+        ShowToolWorkspace(_bphscView, "Static compound (BPHSC)", () => { ShowShrineScene(); return Task.CompletedTask; });
     }
 
     internal void ShowShrineScene()
     {
         PauseEditorAnimation(); _actorPlaying = false; StopSimulation();
-        _shrineView ??= new ShrineSceneView(this, ModelSurface != null) { OpenCompound = path =>
+        _shrineView ??= new ShrineSceneView(this, ModelSurface != null) { OpenCompound = ShowStaticCompoundAsync };
+        var view=_shrineView;
+        ShowToolWorkspace(view, "TotK Map Editor", async () =>
         {
-            _compoundBack = () => { ShowShrineScene(); return Task.CompletedTask; };
-            return ShowStaticCompoundAsync(path);
-        } };
-        ShowToolWorkspace(_shrineView, "Map scene", () => { Content = _mainContent; return Task.CompletedTask; });
+            if (!await view.CanCloseAsync()) return;
+            bool releasedScene=view.Assets!=null;
+            view.Unload();
+            Content=_mainContent;
+            _shrineView=null;
+            if (releasedScene) await BotwMapView.ReclaimClosedSectionAsync();
+        });
     }
 
     internal async Task ShowMapEditor()
@@ -111,9 +104,17 @@ public sealed partial class MainWindow
             // A background task in a retained, hidden workspace must not swallow Back.
             bool busy = view switch { CollisionView v => v.Busy, BphscView v => v.Busy,
                 ShrineSceneView v => v.Busy, BotwMapView v => v.Busy, IconToolView v => v.Busy, _ => false };
-            if (busy) return;
+            if (busy && view is not ShrineSceneView) return;
             returning = true;
-            try { await back(); UpdateActorPlayback(); }
+            try
+            {
+                if (view is ShrineSceneView { Busy: true } map)
+                {
+                    await map.CancelLoad();
+                    if (map.Busy) return; // A placement export cannot be interrupted.
+                }
+                await back(); UpdateActorPlayback();
+            }
             finally { returning = false; }
         };
         Grid.SetColumn(button, 1); footer.Children.Add(button); DockPanel.SetDock(footer, Dock.Bottom); shell.Children.Add(footer);

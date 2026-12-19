@@ -35,6 +35,14 @@ internal static class MapPlacementOnlyChecks
         assets.Model.Meshes.Add(mesh); assets.Model.TriangleCount++;
         var editor = new ShrinePlacementEditor(assets, root);
         Require(editor.EditRestriction(0) != null, "Unconfirmed missing-collision edit enabled");
+        var active = new ShrinePlacementEditor(assets with { ActiveRigidBodies = ["Test","RailActor"] }, root);
+        Require(active.EditRestriction(0) == null && active.EditRestriction(3) != null && active.EditRestriction(2) != null,
+            "Actor-owned collision must not unlock rails or unknown actors");
+        active.Move(0,new(2,3,4));
+        Require(active.EditRestriction(2) != null && !active.PlacementOnly, "Moving an active object unlocked the entire scene");
+        active.SetPlacementOnly(true);
+        active.Undo();
+        Require(active.Scene.Actors[0].LocalPosition == new Vector3(1,2,3), "Switching after an actor-only edit lost history");
         editor.SetPlacementOnly(true);
         Require(editor.EditRestriction(0) == null, "Placement-only transform still blocked");
         foreach (int blocked in new[] { 3,4,5 }) Require(editor.EditRestriction(blocked) != null, "Protected placement became editable");
@@ -88,6 +96,34 @@ internal static class MapPlacementOnlyChecks
         Ui(path, output);
         if (nativeRoot != null)
         {
+            Field(nativeRoot,output);
+            string retreat = Path.Combine(nativeRoot,"Banc/MainField/Cave/Map_Fld_Zora_RetreatSet_B_01_Static.bcett.byml.zs");
+            if (File.Exists(retreat))
+            {
+                var cave = Task.Run(() => ShrineSceneAssets.Load(retreat, nativeRoot)).GetAwaiter().GetResult();
+                var chest = cave.Scene.Actors.Single(a => a.Hash == 0xe73c54e56200079bUL);
+                var chestEdit = new ShrinePlacementEditor(cave, nativeRoot);
+                var originalCollision = cave.Compound?.Snapshot();
+                if (cave.Compound != null)
+                {
+                    Require(chestEdit.PopulationRestriction(chest.Index,true) != null, "Deleting a linked chest would leave a stale collision entry");
+                    Require(!chestEdit.HasFieldChanges,"Opening cave modified collision");
+                }
+                Require(chest.Name == "TBox_Field_Wood" && !chestEdit.PlacementOnly && chestEdit.EditRestriction(chest.Index) == null,
+                    "Retreat chest was blocked: " + chestEdit.EditRestriction(chest.Index));
+                var destination = chest.LocalPosition + Vector3.UnitY;
+                chestEdit.Move(chest.Index, destination);
+                chestEdit.Undo();
+                Require(chestEdit.Scene.Actors[chest.Index].LocalPosition == chest.LocalPosition, "Chest undo lost placement");
+                chestEdit.Redo();
+                Require(originalCollision == null || originalCollision.SequenceEqual(chestEdit.Compound!.Snapshot()), "Chest move changed cave collision");
+                Require(!chestEdit.PlacementOnly && chestEdit.CanChangeEditMode, "Chest move changed edit mode or locked other edits");
+                var folder = chestEdit.Save(output);
+                var reopenedChest = ShrineSceneDocument.Load(Path.Combine(folder,"romfs",Path.GetRelativePath(nativeRoot,retreat)),[nativeRoot]);
+                Require(reopenedChest.Actors.Single(a => a.Hash == chest.Hash).Position == destination &&
+                    !Directory.Exists(Path.Combine(folder,"romfs/Phive")), "Chest save changed collision or lost placement");
+                Console.WriteLine("PASS: Zora retreat chest with actor-owned collision, move/undo/redo/save/reopen.");
+            }
             string nativePath = Path.Combine(nativeRoot, "Banc/MainField/F-4_Static.bcett.byml.zs");
             byte[] fingerprint = SHA256.HashData(File.ReadAllBytes(nativePath));
             var scene = ShrineSceneDocument.Load(nativePath, [nativeRoot]);
@@ -134,21 +170,184 @@ internal static class MapPlacementOnlyChecks
         Console.WriteLine("PASS placement-only transforms, models, copy/delete, undo/redo, BANC preservation, mode guard, UI confirmation and protected actors.");
     }
 
+    private static void Field(string root, string output)
+    {
+        string scene = Path.Combine(root,"Banc/MainField/I-4_Static.bcett.byml.zs");
+        if (!File.Exists(scene)) return;
+        var actors = ShrineSceneDocument.Load(scene,[root]).Actors.Select(a => a with
+            { SourceScene=scene, SourceIndex=a.Index, LocalPosition=a.Position, WorldTransform=ShrineSceneAssets.Placement(a) }).ToList();
+        var assets = new ShrineSceneAssets(new(actors), new VisualModelData { SourcePath = scene }, null,null,[],0);
+        var editor = new ShrinePlacementEditor(assets,root);
+        var tiles = ShrineFieldCollision.Load(assets,root,[scene],default).Sources;
+        Require(tiles.Count == 16,"Missing field tiles");
+        foreach (string kind in new[]{"Waterfall","Cylinder"})
+        {
+            var (file,source,volume) = tiles.SelectMany(t=>t.Value.Water.Where(w=>w.Kind==kind && t.Value.WaterOwner(w)!=0)
+                .Select(w=>(t.Key,t.Value,w))).First(x=>actors.Any(a=>a.PlacementId==x.Value.WaterOwner(x.w)));
+            ulong id = source.WaterOwner(volume);
+            var actor = actors.Single(a=>a.PlacementId==id);
+            var waterEdit = new ShrinePlacementEditor(assets,root);
+            var step = Vector3.UnitY * 2;
+            waterEdit.Move(actor.Index,actor.LocalPosition + step);
+            waterEdit.Undo();
+            Require(!waterEdit.HasFieldChanges,"Water undo retained collision changes");
+            waterEdit.Redo();
+            string saved = waterEdit.Save(Path.Combine(output,kind));
+            var reopened = BphscDocument.ParseField(BphscDocument.ReadResource(Path.Combine(saved,"romfs",Path.GetRelativePath(root,file)),[root]));
+            Require(reopened.Water[volume.Index].Position == volume.Position + step,"Water volume lost local offset");
+            var bytes = reopened.Snapshot();
+            var original = source.Snapshot();
+            foreach (var w in source.Water.Where(w=>source.WaterOwner(w)==id))
+                original.AsSpan(w.Offset+36,12).CopyTo(bytes.AsSpan(w.Offset+36));
+            ShrinePlacementChecks.CheckCollisionTransforms(source,BphscDocument.ParseField(bytes),
+                new Dictionary<ulong,Matrix4x4>{{id,Matrix4x4.CreateTranslation(step)}});
+            var rotated = source.TransformFieldActors(new Dictionary<ulong,Matrix4x4>{{id,Matrix4x4.CreateRotationY(.25f)}});
+            Require(Vector3.Distance(rotated.Water[volume.Index].Position,Vector3.Transform(volume.Position,Matrix4x4.CreateRotationY(.25f))) < .001f &&
+                Math.Abs(rotated.Water[volume.Index].Rotation.Y - volume.Rotation.Y - .25f)<.001f,"Water volume rotation lost offset");
+            bool refused = false;
+            try { waterEdit.SetTransform(actor.Index,ShrineTransform.Local(actor) with {Scale=new Vector3(2)}); }
+            catch (NotSupportedException) { refused = true; }
+            Require(refused && waterEdit.Scene.Actors[actor.Index].LocalPosition == actor.LocalPosition + step,"Unsupported water resize was not atomic");
+            Console.WriteLine($"PASS: {kind} {actor.Name} with actor offset, undo/redo, export and reopen.");
+        }
+        var baked = tiles.SelectMany(t => t.Value.ActorLinks.Where(l => l.FirstInstance!=uint.MaxValue)
+            .Select(l => (l.Hash,File:t.Key))).ToDictionary(l=>l.Hash,l=>l.File);
+        var targets = actors.Where(a => a.Name.Contains("CliffZora") && baked.ContainsKey(a.PlacementId) && editor.EditRestriction(a.Index)==null)
+            .DistinctBy(a => baked[a.PlacementId]).Take(2).ToArray();
+        Require(targets.Length == 2,"Missing editable field cliffs");
+        var pairs = ShrineSceneAssets.FarModelOwners(assets.Scene);
+        Require(targets.Any(t=>pairs.ContainsValue(t.Index)),"Missing linked far model");
+        var delta = Vector3.UnitY * 1.25f;
+        editor.MoveTogether(targets.Select(a=>a.Index),delta);
+        Require(editor.HasFieldChanges && !editor.CanChangeEditMode,"Collision edit could be lost by changing mode");
+        editor.Undo(); Require(!editor.HasFieldChanges,"Field undo left modified tiles");
+        editor.Redo();
+        string folder = Path.Combine(editor.Save(output),"romfs");
+        var result = ShrineSceneDocument.Load(Path.Combine(folder,Path.GetRelativePath(root,scene)),[root]);
+        Require(Directory.GetFiles(Path.Combine(folder,"Phive"),"*",SearchOption.AllDirectories).Length==2,"Unexpected collision exports");
+        foreach (var a in targets)
+        {
+            var file = baked[a.PlacementId];
+            var tile = BphscDocument.ParseField(BphscDocument.ReadResource(Path.Combine(folder,Path.GetRelativePath(root,file)),[root]));
+            ShrinePlacementChecks.CheckCollisionTransforms(tiles[file],tile,new Dictionary<ulong,Matrix4x4>{{a.PlacementId, Matrix4x4.CreateTranslation(delta)}});
+            Require(result.Actors.Single(actor=>actor.Hash==a.Hash).Position == a.Position + delta,"Field placement did not follow collision");
+            foreach (var far in pairs.Where(p=>p.Value==a.Index))
+                Require(result.Actors[far.Key].Position == a.Position+delta, "Linked far model stayed behind");
+        }
+        Console.WriteLine("PASS: I-4 two-tile actor and collision edit, exact unrelated bytes, undo/redo/export/reopen.");
+        CheckWaterBox(root, Path.Combine(output,"box"));
+        CheckFieldGroup(root, Path.Combine(output,"group"));
+    }
+
+    private static void CheckFieldGroup(string root, string output)
+    {
+        string scene = Path.Combine(root,"Banc/MainField/H-5_Static.bcett.byml.zs");
+        if (!File.Exists(scene)) return;
+        var actors = new List<ShrineActor>();
+        foreach (var path in new[]{scene,ShrineSceneCatalog.Companion(scene)}.OfType<string>())
+        foreach (var a in ShrineSceneDocument.Load(path,[root]).Actors)
+            actors.Add(a with { Index=actors.Count, SourceScene=path, SourceIndex=a.Index, LocalPosition=a.Position,
+                WorldTransform=ShrineSceneAssets.Placement(a) });
+        var assets = new ShrineSceneAssets(new(actors),new VisualModelData { SourcePath=scene },null,null,[],0);
+        var editor = new ShrinePlacementEditor(assets,root);
+        var controller = actors.First(a=>a.Name=="GroundControlActor_Rotate");
+        var group = editor.GroundControl(controller.Index)!;
+        Require(group.Members.Count>=2 && group.MoveRestriction==null,"H-5 platform: "+group.MoveRestriction);
+        var delta = Vector3.UnitY * 2;
+        var pivot = ShrineTransform.Local(controller) with { Position=controller.Position+delta };
+        void Move(bool together) => editor.SetGroundControl(controller.Index,pivot,together,(ushort)controller.GroupId,
+            controller.GroupGuid,new Dictionary<string,float[]>());
+        Move(false);
+        var platform = actors.Single(a=>a.GroupGuid==controller.GroupGuid && a.Index!=controller.Index);
+        Require(editor.Scene.Actors[platform.Index].Position==platform.Position,"Pivot-only edit moved the platform");
+        var originalTiles = ShrineFieldCollision.Load(assets,root,[scene],default).Sources;
+        var linked = originalTiles.Single(t=>t.Value.ActorLinks.Any(l=>l.Hash==platform.PlacementId && l.FirstInstance!=uint.MaxValue));
+        void CheckOffset(string folder,Vector3 frameDelta,Vector3 relativeDelta)
+        {
+            string path = Path.Combine(editor.Save(Path.Combine(output,folder)),"romfs",Path.GetRelativePath(root,linked.Key));
+            var tile = BphscDocument.ParseField(BphscDocument.ReadResource(path,[root]));
+            var before = linked.Value.Bodies.Single(b=>b.PlacementGroupId==controller.GroupGuid);
+            var after = tile.Bodies.Single(b=>b.PlacementGroupId==controller.GroupGuid);
+            Require(after.Position == before.Position+frameDelta,"Incorrect field body pivot");
+            tile.SetBody(after.Index,before.Position,before.Rotation);
+            ShrinePlacementChecks.CheckCollisionTransforms(linked.Value,tile,
+                new Dictionary<ulong,Matrix4x4>{{platform.PlacementId,Matrix4x4.CreateTranslation(relativeDelta)}});
+        }
+        CheckOffset("pivot",delta,-delta);
+        editor.SetGroundControl(controller.Index,ShrineTransform.Local(controller),true,(ushort)controller.GroupId,
+            controller.GroupGuid,new Dictionary<string,float[]>());
+        Require(editor.Scene.Actors[platform.Index].Position==platform.Position-delta,"Second edit lost the member offset");
+        CheckOffset("return",Vector3.Zero,-delta);
+        editor.Undo();
+        editor.Undo();
+        Require(!editor.HasFieldChanges,"Undo kept pivot-only edits");
+        Console.WriteLine("PASS: H-5 pivot-only move and subsequent assembly move preserve world-space collision.");
+        Move(true);
+        editor.Undo();
+        Require(!editor.HasFieldChanges,"Undo kept group changes");
+        editor.Redo();
+        string saved = editor.Save(output);
+        foreach (int index in group.Members)
+        {
+            var original = actors[index];
+            var path = Path.Combine(saved,"romfs",Path.GetRelativePath(root,original.SourceScene));
+            Require(ShrineSceneDocument.Load(path,[root]).Actors[original.SourceIndex].Position==original.Position+delta,"Group member left behind");
+        }
+        var tiles = ShrineFieldCollision.Load(assets,root,[scene],default).Sources;
+        Require(tiles.Count==16,"H-5 tiles missing");
+        foreach (var (file,source) in tiles)
+        {
+            var body = source.Bodies.Single(b=>b.PlacementGroupId==controller.GroupGuid);
+            var path = Path.Combine(saved,"romfs",Path.GetRelativePath(root,file));
+            var result = BphscDocument.ParseField(BphscDocument.ReadResource(path,[root]));
+            source.SetBody(body.Index,body.Position+delta,body.Rotation);
+            Require(source.Snapshot().SequenceEqual(result.Snapshot()),"Group collision changed outside the pivot");
+        }
+        Console.WriteLine("PASS: H-5 platform members, undo/redo and byte-exact body frames in all 16 tiles.");
+    }
+
+    private static void CheckWaterBox(string root, string output)
+    {
+        string scene = Path.Combine(root,"Banc/MainField/I-5_Static.bcett.byml.zs");
+        if (!File.Exists(scene)) return;
+        var actors = ShrineSceneDocument.Load(scene,[root]).Actors.Select(a => a with
+            { SourceScene=scene, SourceIndex=a.Index, LocalPosition=a.Position, WorldTransform=ShrineSceneAssets.Placement(a) }).ToList();
+        var assets = new ShrineSceneAssets(new(actors), new VisualModelData { SourcePath = scene }, null,null,[],0);
+        var editor = new ShrinePlacementEditor(assets,root);
+        foreach (var (file,source) in ShrineFieldCollision.Load(assets,root,[scene],default).Sources)
+        foreach (var box in source.Water.Where(w=>w.Kind=="Box"))
+        {
+            ulong id = source.WaterOwner(box);
+            if (id==0 || actors.FirstOrDefault(a=>a.Name=="FldObj_WaterPlane_A_01" && a.PlacementId==id) is not {} plane) continue;
+            editor.SetTransform(plane.Index,ShrineTransform.Local(plane) with { Scale=plane.Scale * 1.25f });
+            string saved = editor.Save(output);
+            var reopened = BphscDocument.ParseField(BphscDocument.ReadResource(Path.Combine(saved,"romfs",Path.GetRelativePath(root,file)),[root]));
+            var scaled = reopened.Water[box.Index];
+            Require(Vector3.Distance(scaled.Size,box.Size*1.25f)<.001f && Vector3.Distance(scaled.Position,
+                plane.Position + (box.Position-plane.Position)*1.25f)<.002f && reopened.WaterOwner(scaled)==id,"Box resize lost ownership or pivot");
+            Console.WriteLine("PASS: I-5 water plane box resize/export/reopen.");
+            return;
+        }
+        throw new Exception("No I-5 water plane fixture.");
+    }
+
     private static void Ui(string path, string output)
     {
         var owner = new Window { Width = 1440, Height = 900 };
-        var view = new ShrineSceneView(owner, graphics: false); owner.Content = view; owner.Show(); Dispatcher.UIThread.RunJobs();
+        var view = new ShrineSceneView(owner, graphics: false, initialRoot: ""); owner.Content = view; owner.Show(); Dispatcher.UIThread.RunJobs();
         while (view.Busy) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(5); }
         var load = view.LoadPathAsync(path);
         while (!load.IsCompleted) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(5); }
         load.GetAwaiter().GetResult(); Dispatcher.UIThread.RunJobs();
-        var toggle = view.GetVisualDescendants().OfType<CheckBox>().Single(c => c.Name == "PlacementOnly");
-        toggle.IsChecked = true; Dispatcher.UIThread.RunJobs();
-        Require(owner.OwnedWindows.Count == 1, "Placement-only warning missing");
-        owner.OwnedWindows.Single().Close(false); Dispatcher.UIThread.RunJobs();
-        Require(toggle.IsChecked == false && !view.Editing!.PlacementOnly, "Cancelled mode was applied");
-        toggle.IsChecked = true; Dispatcher.UIThread.RunJobs(); owner.OwnedWindows.Single().Close(true); Dispatcher.UIThread.RunJobs();
-        Require(view.Editing!.PlacementOnly && view.Viewport.CanTransform, "Mode did not enable viewport editing");
+        Require(!view.GetVisualDescendants().OfType<CheckBox>().Any(c => c.Name == "PlacementOnly") && !view.Editing!.PlacementOnly,
+            "Map toolbar exposed placement-only mode or silently enabled it");
+        var settings = view.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content,"Render settings"));
+        var panel = (StackPanel)((Flyout)settings.Flyout!).Content!;
+        var animations = panel.Children.OfType<CheckBox>().Single(c => Equals(c.Content,"Material Animations"));
+        Require(animations.IsChecked == true && !panel.Children.OfType<ComboBox>().Any(c => c.Items.Contains("1x (30 fps)")),
+            "Expected a single enabled material animation toggle instead of speed choices");
+        animations.IsChecked = false;
+        animations.IsChecked = true;
         using (var frame = Avalonia.Headless.HeadlessWindowExtensions.CaptureRenderedFrame(owner)!) frame.Save(Path.Combine(output, "placement-only.png"));
         owner.Close();
     }

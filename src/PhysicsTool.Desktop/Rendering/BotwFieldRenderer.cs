@@ -61,6 +61,7 @@ internal sealed unsafe class BotwFieldRenderer(GL gl,bool es) : IDisposable
         gl.TexParameter(TextureTarget.Texture2DArray,TextureParameterName.TextureWrapT,(int)GLEnum.Repeat);
         UploadMips(a, InternalFormat.Srgb8, PixelFormat.Rgb);return _linearAlbedo;
     }
+    internal uint SceneDepthTexture => _scene?.DepthTexture ?? 0;
     internal void Snapshot(int width,int height,bool copyDepth=true) => (_scene??=new(gl)).CopyFromCurrent(width,height,copyDepth,hdr:true);
     internal static string Read(string name)
     {
@@ -82,6 +83,7 @@ internal sealed unsafe class BotwFieldRenderer(GL gl,bool es) : IDisposable
         try
         {
             string fragment=Read(water?"water.frag":"terrain.frag");
+            if (water) fragment = "#define PT_POOL\n" + ModelGlRenderer.Source("TotkFieldLight.glsl",es) + "\n" + fragment;
             string terrainLight=water ? "" : "\n#define fma(a,b,c) ((a)*(b)+(c))\n"+BotwShaderSource.Read("Common.glsl")
                 +"\n"+Read("terrain_lighting.glsl").Replace("#include \"Lighting.glsl\"",BotwShaderSource.Read("Lighting.glsl"))+"\n";
             fs=Compile(ShaderType.FragmentShader,"uniform vec3 cameraPosition;\nuniform mat4 viewMatrix;\nuniform float sunIntensity;\nlayout(location=0) out vec4 fragmentColor;\n"+BotwHdrComposition.LinearColor+(water?Read("scene_sampling.glsl"):Read("ground_light.glsl"))+terrainLight+fragment);
@@ -98,20 +100,41 @@ internal sealed unsafe class BotwFieldRenderer(GL gl,bool es) : IDisposable
     private void V(string name,Vector3 vector)=>gl.Uniform3(L(name),vector.X,vector.Y,vector.Z);
     private void Texture(string name,int unit,uint id,TextureTarget target=TextureTarget.Texture2D)
     {gl.ActiveTexture(TextureUnit.Texture0+unit);gl.BindTexture(target,id);gl.Uniform1(L(name),unit);}
-    internal void Bind(BotwFieldMaterial material,Matrix4x4 camera,Matrix4x4 view,Vector3 eye,int width,int height,float time,BotwMapSky sky, Vector3 sun, Vector3 directColor,float exposure,float directIntensity = 1,Matrix4x4? actualProjection = null,bool terrainContact = false,bool captureTerrain = false,uint lavaEmission = 0,uint lavaNormal = 0)
+    internal void Bind(BotwFieldMaterial material,Matrix4x4 camera,Matrix4x4 view,Vector3 eye,int width,int height,float time,BotwMapSky sky, Vector3 sun, Vector3 directColor,float exposure,float directIntensity = 1,Matrix4x4? actualProjection = null,bool terrainContact = false,bool captureTerrain = false,uint lavaEmission = 0,uint lavaNormal = 0,bool selected = false, IconShadowMap? shadow = null,bool skyPool = false,bool coldPool = false)
     {
         Matrix4x4.Invert(view,out var inverseView);var projection=actualProjection??inverseView*camera;
         _program=Program(material.Water);gl.UseProgram(_program);M("fieldProjection",projection);M("viewMatrix",view);V("cameraPosition",eye);
         gl.Uniform1(L("sunIntensity"),directIntensity);
         if(material.Water)
         {
+            gl.Uniform1(L("displaySrgb"),material.DisplaySrgb?1:0);
+            gl.Uniform1(L("skyPool"),skyPool && material.DisplaySrgb && !material.SludgePreview ? 1 : 0);
+            gl.Uniform1(L("coldPool"),coldPool ? 1 : 0);
+            V("poolSun",sun);
+            gl.Uniform1(L("ptSunDepth"),4);
+            gl.Uniform1(L("ptSunEnabled"),shadow != null ? 1 : 0);
+            if (shadow != null)
+            {
+                Texture("ptSunDepth",4,shadow.Texture,TextureTarget.Texture2DArray);
+                M("ptSunCamera",shadow.Camera);
+            }
+            gl.Uniform1(L("sludgePreview"),material.SludgePreview?1:0);
+            gl.Uniform1(L("flowMapping"),material.Flow == null ? 0 : material.Flow.MeshUv == null ? 1 : 2);
+            if (material.Flow is {} flow)
+            {
+                V("flowU0",new(flow.First[0],flow.First[2],flow.First[4]));
+                V("flowV0",new(flow.First[1],flow.First[3],flow.First[5]));
+                V("flowU1",new(flow.Second[0],flow.Second[2],flow.Second[4]));
+                V("flowV1",new(flow.Second[1],flow.Second[3],flow.Second[5]));
+            }
+            gl.Uniform1(L("selectedWater"),selected?1f:0f);
             Matrix4x4.Invert(projection,out var inverseProjection);
             M("iceProjection",projection);M("iceInvProjection",inverseProjection);
             // Extract near/far from the actual OpenGL perspective projection.
             float near=projection.M43/(projection.M33-1),far=projection.M43/(projection.M33+1);
             V("iceCamera",new(near,far,0));gl.Uniform2(L("iceViewport"),(float)width,(float)height);gl.Uniform1(L("waterTime"),time);
-            Texture("lavaEmission",2,lavaEmission);Texture("lavaNormal",3,lavaNormal);
-            gl.Uniform1(L("hasLavaEmission"),lavaEmission!=0?1:0);gl.Uniform1(L("hasLavaNormal"),lavaNormal!=0?1:0);
+            Texture("lavaEmission",2,lavaEmission);Texture("surfaceNormalMap",3,lavaNormal);
+            gl.Uniform1(L("hasLavaEmission"),lavaEmission!=0?1:0);gl.Uniform1(L("hasSurfaceNormal"),lavaNormal!=0?1:0);
             gl.Uniform1(L("iceSceneReady"),_scene==null?0:1);
             if(_scene!=null){Texture("iceSceneColor",0,_scene.ColorTexture);Texture("iceSceneDepth",1,_scene.DepthTexture);}
         }

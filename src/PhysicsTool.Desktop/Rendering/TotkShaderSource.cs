@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using HKCLTool;
@@ -11,9 +12,33 @@ internal static class TotkShaderSource
     internal static bool Supports(TotkPreviewMaterial material)
     {
         if (!material.Native || material.IsOot) return false;
-        bool usesGraph = material.Options.Any(p => p.Value is >= 200 and < 300 &&
-            (p.Key.EndsWith("_color", StringComparison.Ordinal) || p.Key is "o_specmask_scaler" or "o_specular_hair"));
+        if (material.Integers.GetValueOrDefault("totkKorok") != 0 ||
+            material.Integers.GetValueOrDefault("totkKeyCrystal") != 0 ||
+            material.Integers.GetValueOrDefault("totkSpiritSurface") != 0 ||
+            material.Integers.GetValueOrDefault("totkDepthsStructure") is 10 or 11 ||
+            material.Integers.GetValueOrDefault("totkWindSurface") != 0 ||
+            material.Integers.GetValueOrDefault("totkSkyFinish") != 0 ||
+            material.Integers.GetValueOrDefault("totkDesertSurface") != 0) return false;
+        // Our native forward pass implements character lighting, not the baked
+        // field-material pass. Use the authored texture preview for static scenery.
+        if (material.Options.GetValueOrDefault("o_static_shape") is 1 or 2 &&
+            (material.Options.GetValueOrDefault("o_enable_bake_texture") != 0 ||
+             material.Textures.Any(t => t?.Name == "CmnTex_BakeDefault"))) return false;
+        // A graph hash can be present even when no material input selects its outputs.
+        bool usesGraph = material.Options.Any(p => p.Value is >= 200 and < 300 && p.Key.StartsWith("o_",StringComparison.Ordinal));
         long pre = material.Options.GetValueOrDefault("o_expression_pre_normal");
+        // Wall streaks are a low-opacity decal even on stripped, unbaked
+        // variants. The native opaque pass loses their albedo coverage.
+        if (material.IsSeal && material.IsTranslucent && pre == 3026252210 &&
+            material.Textures[0]?.Name == "CmnTex_Wall_HyliaLeaking_A_Alb") return false;
+        // Loose terrain rocks use the same array slices as the field. The
+        // character pass also activates their dormant gameplay Gloom overlay.
+        if (pre == 2395356617 && material.Textures[0]?.Name == "MaterialAlb" &&
+            material.Textures[1]?.Name == "MaterialCmb" && material.Textures[2]?.Name == "MaterialCmb") return false;
+        // Stripped field variants can also bind their normal map as the specular placeholder.
+        if (pre == 2395356617 && material.Textures[0]?.Name.EndsWith("_Alb",StringComparison.Ordinal)==true &&
+            material.Textures[1]?.Name.EndsWith("_Nrm",StringComparison.Ordinal)==true &&
+            material.Textures.Skip(2).Contains(material.Textures[1])) return false;
         long post = material.Options.GetValueOrDefault("o_expression_post_normal");
         if (usesGraph && (pre != 0 ? pre is not (2197096204 or 2583175971 or 2679514330 or 763730240 or 2207006048)
             : post != 3965060848)) return false;
@@ -52,7 +77,18 @@ internal static class TotkShaderSource
         return string.Join("\n", options.Where(p => Regex.IsMatch(p.Key, @"^[A-Za-z_]\w*$"))
             .Select(p => $"#define {p.Key} {p.Value.ToString(CultureInfo.InvariantCulture)}")) + "\n";
     }
+    private static readonly ConcurrentDictionary<string, string> Sources = new(StringComparer.Ordinal);
+    private static readonly Lazy<(string Name, string Type)[]> Samplers = new(() =>
+        NativeMaterialState.GlobalSamplers(Sources.GetOrAdd("Material.vert", Prepare),
+            Sources.GetOrAdd("Material.frag", Prepare), 8));
+    internal static (string Name, string Type)[] GlobalSamplers() => Samplers.Value;
     internal static string Build(string name, string defines, bool es)
+    {
+        string source = Sources.GetOrAdd(name, Prepare);
+        return (es ? "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DArray;\nprecision highp sampler2DArrayShadow;\nprecision highp sampler3D;\n" : "#version 150\n#extension GL_ARB_shader_bit_encoding : require\n")
+            + "#define fma(a,b,c) ((a)*(b)+(c))\n" + defines + source;
+    }
+    private static string Prepare(string name)
     {
         string Expand(string file)
         {
@@ -98,9 +134,8 @@ internal static class TotkShaderSource
         if (name.EndsWith(".frag", StringComparison.Ordinal))
         {
             source = Regex.Replace(source, @"\bvoid\s+main\s*\(", "void TotkMain(");
-            source += "\nuniform float ptBrightness;\nvoid main() { TotkMain(); vec3 c=max(oColor.rgb,vec3(0))*ptBrightness; oColor.rgb=mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)); }\n";
+            source += "\nuniform float ptBrightness;\nuniform float ptSelected;\nvoid main() { TotkMain(); vec3 c=max(oColor.rgb,vec3(0))*ptBrightness; oColor.rgb=mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)); oColor.rgb=mix(oColor.rgb,vec3(1.0,0.65,0.12),ptSelected*0.45); }\n";
         }
-        return (es ? "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DArray;\nprecision highp sampler2DArrayShadow;\nprecision highp sampler3D;\n" : "#version 150\n#extension GL_ARB_shader_bit_encoding : require\n")
-            + "#define fma(a,b,c) ((a)*(b)+(c))\n" + defines + source;
+        return name == "Material.vert" ? ModelGlRenderer.InstanceVertex(source) : source;
     }
 }

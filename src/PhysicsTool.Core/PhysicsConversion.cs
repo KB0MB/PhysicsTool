@@ -4,7 +4,8 @@ namespace PhysicsTool.Core;
 
 public enum PhysicsConversionTarget { Hkcl, Bphcl, Bphyssb, Bphhb }
 public sealed record PhysicsConversionOptions(HkclPlatform Platform = HkclPlatform.WiiU,
-    IReadOnlyDictionary<int, float>? MassScales = null, IReadOnlyDictionary<int, float>? ConstraintScales = null);
+    IReadOnlyDictionary<int, float>? MassScales = null, IReadOnlyDictionary<int, float>? ConstraintScales = null,
+    IReadOnlyCollection<BotwCompatibilityFix>? BotwFixes = null);
 public sealed record PhysicsConversionResult(string Format, int Entries);
 
 public sealed class PhysicsConversion
@@ -31,6 +32,7 @@ public sealed class PhysicsConversion
     private readonly string? _sourcePath;
     private readonly IReadOnlyList<VisualModelBone>? _modelBones;
     public PhysicsConversionTarget Target { get; }
+    public bool CanReviewBotw { get; }
     public string Format => Target.ToString().ToUpperInvariant();
     public string Extension => "." + Target.ToString().ToLowerInvariant();
     public string SuggestedFileName => (string.IsNullOrWhiteSpace(_sourcePath) ? "Physics" : Path.GetFileNameWithoutExtension(_sourcePath)) + Extension;
@@ -44,9 +46,10 @@ public sealed class PhysicsConversion
         _source = OotConversionExport.NormalizeForOlderGame(source);
         _sourcePath = sourcePath;
         _modelBones = modelBones?.Select(b => new VisualModelBone { Index = b.Index, ParentIndex = b.ParentIndex,
-            Name = b.Name, Sources = b.Sources, Position = b.Position, Rotation = b.Rotation, Scale = b.Scale }).ToArray();
+            AffineTransform = b.AffineTransform, Name = b.Name, Sources = b.Sources, Position = b.Position, Rotation = b.Rotation, Scale = b.Scale }).ToArray();
         Target = source.IsBphcl ? PhysicsConversionTarget.Hkcl : source.IsBphyssb ? PhysicsConversionTarget.Bphhb
             : source.IsBphhb ? PhysicsConversionTarget.Bphyssb : PhysicsConversionTarget.Bphcl;
+        CanReviewBotw = !source.IsOot && Target is PhysicsConversionTarget.Hkcl or PhysicsConversionTarget.Bphyssb;
         Scales = Target == PhysicsConversionTarget.Hkcl ? _source.GetBphclConversionScaleSuggestions() : [];
         var warnings = Target == PhysicsConversionTarget.Hkcl
             ? Enumerable.Range(0, _source.GetClothSummaries().Count).SelectMany(i =>
@@ -57,6 +60,19 @@ public sealed class PhysicsConversion
                 .Distinct().ToArray()
             : Target == PhysicsConversionTarget.Bphhb ? _source.GetBphhbConversionWarnings() : [];
         FidelityWarnings = source.IsOot ? warnings.Prepend(OotConversionExport.OlderGameWarning).ToArray() : warnings;
+    }
+
+    // Inspect the actual BotW tables, after binding, curve packing and scale conversion.
+    public BotwCompatibilityReport ReviewBotwCompatibility(PhysicsConversionOptions options)
+    {
+        if (!CanReviewBotw) throw new InvalidOperationException("Choose a TotK to BotW conversion.");
+        var path = Path.Combine(Path.GetTempPath(), "PhysicsTool-review-" + Guid.NewGuid().ToString("N") + Extension);
+        try
+        {
+            Export(path, options with { BotwFixes = null });
+            return BotwCompatibility.Review(path, Target, _modelBones, options.Platform, []);
+        }
+        finally { File.Delete(path); }
     }
 
     public PhysicsConversionResult Export(string path, PhysicsConversionOptions options)
@@ -91,6 +107,11 @@ public sealed class PhysicsConversion
                 case PhysicsConversionTarget.Bphhb:
                     source.ExportBphhb(temporary, _modelBones);
                     break;
+            }
+            if (options.BotwFixes is { Count: > 0 } fixes)
+            {
+                if (!CanReviewBotw) throw new InvalidOperationException("BotW fixes require a TotK source.");
+                BotwCompatibility.Review(temporary, Target, _modelBones, options.Platform, fixes);
             }
             var check = new HkclService(); check.Load(temporary);
             var expectedType = Target switch { PhysicsConversionTarget.Hkcl => !check.IsReadOnlyExternal,

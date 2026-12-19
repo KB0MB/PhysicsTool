@@ -8,7 +8,7 @@ namespace PhysicsTool.Core;
 internal static class BotwTerrainWater
 {
     // The two 16-bit channels straddle zero at 0x7fff/0x8000.
-    private static float Current(ushort bits) => bits <= 32767 ? (bits-32767)/32767f : (bits-32768)/32767f;
+    internal static float Current(ushort bits) => bits <= 32767 ? (bits-32767)/32767f : (bits-32768)/32767f;
 
     internal static double TriangleHeight(Func<int,int,double> h,double x,double z,int side)
     {

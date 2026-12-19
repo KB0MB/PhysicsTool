@@ -23,7 +23,17 @@ vec4 ExpressionPreOutput(int n)
 #endif
 #if o_expression_pre_normal == 2207006048
     // eye: out0 = texture0 * texture3 (iris colour), out1 = both highlight discs (proctexture 4 / 5) * p_const_value4
-    if (n == 0) return TexSample(0) * TexSample(3);
+    if (n == 0) {
+#ifdef pt_eye_shadow_slot
+        vec4 shade = RawTexSample(pt_eye_shadow_slot, TextureUV(3));
+#if pt_eye_shadow_mono
+        shade = vec4(shade.rrr, 1.0);
+#endif
+        return TexSample(0) * shade;
+#else
+        return TexSample(0) * TexSample(3);
+#endif
+    }
     if (n == 1) return vec4(fma(TexSample(4).x, Mat.p_const_value4, TexSample(5).x * Mat.p_const_value4));
 #endif
     return vec4(0.0);

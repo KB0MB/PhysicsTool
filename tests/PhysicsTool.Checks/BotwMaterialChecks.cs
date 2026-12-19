@@ -18,6 +18,12 @@ internal static class BotwMaterialChecks
         Require(mesh.Material.UseBotwPreviewShader && mesh.Material.Clone().UseBotwPreviewShader, "BotW profile and cloning");
         Require(mesh.Material.AlbedoUvSet == "_u1" && mesh.Material.SpmUvSet == "_u0" && mesh.Material.NormalUvSet == "_u1", "per-texture UV channels");
         var vertices = ModelVertices.Build(mesh);
+        var scratch = Enumerable.Repeat(float.NaN, vertices.Length * 2).ToArray();
+        var originalBuffer = scratch;
+        var packed = ModelVertices.Pack(mesh, ref scratch);
+        Require(ReferenceEquals(originalBuffer, scratch) && packed.SequenceEqual(vertices),
+            "Pose packing must reuse capacity and return only the active vertices");
+        Require(ModelVertices.Pack(new VisualModelMesh(), ref scratch).IsEmpty, "Empty pose leaked previous mesh data");
         Require(vertices[26] == 0 && vertices[27] == 1 && vertices[28] == 1 && vertices[29] == 0 && vertices[30] == 0 && vertices[31] == 1, "GPU vertex UV stream");
         Require(Vector3.Dot(new(vertices[16], vertices[17], vertices[18]), Vector3.UnitY) > .99f, "tangents use selected normal UVs");
         ToolboxBotwMaterial.Apply("uking_mat", options, new Dictionary<string, string> { ["_u1"] = "_u0" }, mesh, warnings);

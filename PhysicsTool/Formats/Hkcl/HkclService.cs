@@ -5387,6 +5387,7 @@ public sealed partial class HkclService
         var parents = GetValue(skeleton, "parentIndices") as IList;
         var poses = GetValue(skeleton, "referencePose") as IList;
 
+        BotwSkeletonNames.CheckAliases(source.Bones.Select(b => b.Name), BotwSkeletonNames.Local);
         foreach (var sourceBone in source.Bones)
         {
             var targetIndex = sourceToTargetBone[sourceBone.Index];
@@ -6802,11 +6803,9 @@ public sealed partial class HkclService
         return -1;
     }
 
-    private static string StripBphclPrefix(string name) =>
-        name.StartsWith("Link:", StringComparison.OrdinalIgnoreCase) ? name[5..] : name;
+    private static string StripBphclPrefix(string name) => BotwSkeletonNames.Local(name);
 
-    private static string EnsureLinkPrefix(string name) =>
-        name.StartsWith("Link:", StringComparison.OrdinalIgnoreCase) ? name : "Link:" + name;
+    private static string EnsureLinkPrefix(string name) => "Link:" + BotwSkeletonNames.Local(name);
 
     private hkRootLevelContainer RequireRoot()
     {

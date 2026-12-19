@@ -51,11 +51,8 @@ bool IsProcTexture(int n, out int type, out int A, out int B)
     return false;
 }
 
-vec4 TexSample(int n)
+vec4 RawTexSample(int n, vec2 uv)
 {
-    vec2 uv = TextureUV(n);
-    int ptype, pA, pB;
-    if (IsProcTexture(n, ptype, pA, pB)) return ProcTexture(ptype, uv, pA, pB);
     switch (n)
     {
         case 0: return texture(cTexture0, uv);
@@ -68,6 +65,14 @@ vec4 TexSample(int n)
         case 7: return texture(cTexture7, uv);
     }
     return vec4(0.0);
+}
+
+vec4 TexSample(int n)
+{
+    vec2 uv = TextureUV(n);
+    int ptype, pA, pB;
+    if (IsProcTexture(n, ptype, pA, pB)) return ProcTexture(ptype, uv, pA, pB);
+    return RawTexSample(n, uv);
 }
 
 #include "Expressions.glsl"

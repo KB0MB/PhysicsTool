@@ -95,7 +95,7 @@ internal static class ShrinePlacementChecks
         Console.WriteLine($"PASS: {actor.Name} move/rotate/scale, mesh/collision alignment, exact undo, redo, paired BANC export and unknown-data preservation. Output: {saved}");
     }
 
-    private static void CheckCollisionTransforms(BphscDocument source, BphscDocument result, IReadOnlyDictionary<ulong, Matrix4x4> changes)
+    internal static void CheckCollisionTransforms(BphscDocument source, BphscDocument result, IReadOnlyDictionary<ulong, Matrix4x4> changes)
     {
         byte[] old = source.Snapshot(), saved = result.Snapshot();
         int I32(byte[] b, int at) => BinaryPrimitives.ReadInt32LittleEndian(b.AsSpan(at));

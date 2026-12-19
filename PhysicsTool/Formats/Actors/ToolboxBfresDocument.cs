@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections;
 using System.Numerics;
 using ResU = Syroot.NintenTools.Bfres;
@@ -19,6 +20,18 @@ internal sealed class ToolboxBfresDocument
         if (bytes.Length < 32 || !bytes.AsSpan().StartsWith("FRES"u8)) throw new InvalidDataException("The referenced model resource is not BFRES.");
         IsSwitch = bytes[0xc] == 0xff && bytes[0xd] == 0xfe;
         using var stream = new MemoryStream(bytes, false);
+        ResS.ResFile ReadSwitch()
+        {
+            var strings = ResS.StringCache.Strings;
+            var temporary = new List<long>();
+            try
+            {
+                foreach (long id in ExternalAnimationParameterIds(bytes))
+                    if (strings.TryAdd(id, $"__external_parameter_{id:x16}")) temporary.Add(id);
+                return new ResS.ResFile(stream);
+            }
+            finally { foreach (long id in temporary) strings.Remove(id); }
+        }
         lock (StringTableGate)
         {
             if (IsSwitch && externalStrings != null)
@@ -29,7 +42,7 @@ internal sealed class ToolboxBfresDocument
                     ResS.StringCache.Strings = new();
                     using var names = new MemoryStream(externalStrings, false);
                     _ = new ResS.ResFile(names);
-                    Resource = new ResS.ResFile(stream);
+                    Resource = ReadSwitch();
                 }
                 finally { ResS.StringCache.Strings = previous; }
             }
@@ -43,11 +56,11 @@ internal sealed class ToolboxBfresDocument
                     ResS.StringCache.Strings = new();
                     using var names = new MemoryStream(new TotkResourceCompression(compressionGame).Decode(File.ReadAllBytes(table), TotkResourceCompression.Roots(table)));
                     _ = new ResS.ResFile(names);
-                    Resource = new ResS.ResFile(stream);
+                    Resource = ReadSwitch();
                 }
                 finally { ResS.StringCache.Strings = previous; }
             }
-            else Resource = IsSwitch ? new ResS.ResFile(stream) : new ResU.ResFile(stream);
+            else Resource = IsSwitch ? ReadSwitch() : new ResU.ResFile(stream);
         }
         if (IsSwitch) OotAnimationTracks.Read(bytes, SkeletalAnimations);
         else if (Resource is ResU.ResFile wii && bytes[4] == 4 && bytes[5] == 5)
@@ -57,6 +70,38 @@ internal sealed class ToolboxBfresDocument
             RestoreVisibilityDefaults(bytes, wii);
         }
     }
+    // Some v10 FMAA tracks reference shader parameters absent from the external
+    // strings file. The legacy reader would seek to the 64-bit ID as a file offset.
+    // Keep those tracks unbound without affecting model, sampler or texture names.
+    private static IEnumerable<long> ExternalAnimationParameterIds(byte[] data)
+    {
+        if (data.Length < 0xf0 || data[10] != 10 || (data[0xee] & 2) == 0) yield break;
+        int U16(int offset) => BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(offset));
+        long I64(int offset) => BinaryPrimitives.ReadInt64LittleEndian(data.AsSpan(offset));
+        int Table(int offset, int count, int stride)
+        {
+            long start = I64(offset);
+            return start >= 0xf0 && start <= data.Length - (long)count * stride ? (int)start : -1;
+        }
+        int animations = U16(0xe4), first = Table(0x68, animations, 112);
+        for (int i = 0; first >= 0 && i < animations; i++)
+        {
+            int animation = first + i * 112;
+            if (!data.AsSpan(animation,4).SequenceEqual("FMAA"u8)) yield break;
+            int tracks = U16(animation+98), trackTable = Table(animation+40,tracks,64);
+            for (int j = 0; trackTable >= 0 && j < tracks; j++)
+            {
+                int track = trackTable + j * 64;
+                int parameters = U16(track+50), paramTable = Table(track+8,parameters,24);
+                for (int k = 0; paramTable >= 0 && k < parameters; k++)
+                {
+                    long id = I64(paramTable+k*24);
+                    if (id < 0 || id > int.MaxValue) yield return id;
+                }
+            }
+        }
+    }
+
     private static void RestoreVisibilityDefaults(byte[] bytes, ResU.ResFile wii)
     {
         if (wii.BoneVisibilityAnims.Count + wii.MatVisibilityAnims.Count == 0) return;
@@ -132,14 +177,27 @@ internal sealed class ToolboxActorModel
     private readonly Matrix4x4[] _restWorld;
     private readonly Matrix4x4[] _inverseRest;
     private readonly List<Mesh> _meshes = new();
+    private readonly bool _mapGeometry;
     public string Name { get; }
     public VisualModelData RestPose { get; }
+    private MapSkinPart[]? _skinParts;
+    internal MapSkinPart[] SkinParts => _skinParts ??= _meshes.Select((m, i) =>
+        new MapSkinPart(RestPose.Meshes[i], m.Bones, m.Weights)).ToArray();
+
+    internal Matrix4x4[] SkinPalette(ToolboxActorAnimation clip, int frame)
+    {
+        var matrices = WorldMatrices(clip, frame, null, null);
+        for (int i = 0; i < matrices.Length; i++) matrices[i] = _inverseRest[i] * matrices[i];
+        return matrices;
+    }
     internal ToolboxAutoMaterialAnimation AutoMaterials { get; }
 
     public ToolboxActorModel(ToolboxBfresDocument document, string name, Dictionary<string, VisualModelTexture> textures,
         IReadOnlyDictionary<(string Material, string Sampler), string>? textureOverrides = null, List<string>? warnings = null,
-        IReadOnlySet<string>? hiddenMaterials = null, bool compactOotVertices = true, IReadOnlySet<string>? hiddenBones = null)
+        IReadOnlySet<string>? hiddenMaterials = null, bool compactOotVertices = true, IReadOnlySet<string>? hiddenBones = null,
+        bool mapGeometry = false)
     {
+        _mapGeometry = mapGeometry;
         dynamic model = document.Models.FirstOrDefault(m => (string)m.Name == name)
             ?? throw new InvalidDataException($"BFRES does not contain the referenced model '{name}'. Available: {string.Join(", ", document.Models.Select(m => (string)m.Name))}");
         Name = name;
@@ -210,6 +268,8 @@ internal sealed class ToolboxActorModel
                 verts[v * 8 + 6] = uv.X; verts[v * 8 + 7] = uv.Y;
             }
             VisualModelMesh visual = MakeMaterial((string)shape.Name, material, textures, verts, faces, textureOverrides, warnings);
+            if (mapGeometry && lods.Length > 1 && sourceVertices.Length == positions.Length)
+                visual.DetailLevels = ReadDetailLevels(lods, positions.Length, faces.Length);
             foreach (var attr in attributes.Where(a => a.Key.StartsWith("_u", StringComparison.Ordinal)).OrderBy(a => a.Key))
                 visual.UvSets.Add(new VisualModelUvSet { Name = attr.Key, Coordinates = sourceVertices.SelectMany(v => new[] { attr.Value[v].X, attr.Value[v].Y }).ToArray() });
             BotwPreviewMaterial.Apply((object)material, visual, textures, textureOverrides, warnings);
@@ -264,6 +324,28 @@ internal sealed class ToolboxActorModel
                 mesh.Material.Botw.VertexColors = colors;
             }
         }
+    }
+
+    private static uint[][] ReadDetailLevels(dynamic[] meshes, int vertexCount, int previous)
+    {
+        var levels = new List<uint[]>();
+        foreach (dynamic mesh in meshes.Skip(1).Take(4))
+        {
+            // Optional stripped, empty or unsupported levels must not hide a valid LOD0.
+            if (mesh.PrimitiveType.ToString() != "Triangles") continue;
+            try
+            {
+                uint first = (uint)mesh.FirstVertex;
+                var indices = ((IEnumerable)mesh.GetIndices()).Cast<object>().Take(previous)
+                    .Select(i => checked(Convert.ToUInt32(i) + first)).ToArray();
+                if (indices.Length == 0 || indices.Length >= previous || indices.Length % 3 != 0 ||
+                    indices.Any(i => i >= vertexCount)) continue;
+                levels.Add(indices);
+                previous = indices.Length;
+            }
+            catch (Exception ex) when (ex is OverflowException or IOException or ArgumentException or InvalidDataException) { }
+        }
+        return levels.ToArray();
     }
 
     private static VisualModelMesh MakeMaterial(string shape, dynamic material, Dictionary<string, VisualModelTexture> textures, float[] vertices, uint[] indices,
@@ -350,6 +432,7 @@ internal sealed class ToolboxActorModel
             }
             var src = mesh.Visual;
             pose.Meshes.Add(new() { Name = src.Name, Vertices = vertices, Indices = src.Indices, BaseColor = src.BaseColor, CullingMode = src.CullingMode,
+                DetailLevels = src.DetailLevels, PlacementKey = _mapGeometry ? new object() : null,
                 Tangents = tangents, TangentUvSet = src.TangentUvSet, ShadowOffsets = shadowOffsets,
                 UseMissingTextureFallback = src.UseMissingTextureFallback,
                 Texture = src.Texture, SpecularTexture = src.SpecularTexture, NormalTexture = src.NormalTexture, AmbientOcclusionTexture = src.AmbientOcclusionTexture,

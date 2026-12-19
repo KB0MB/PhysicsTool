@@ -35,6 +35,11 @@ internal static class ClothReactionChecks
         Require(reaction.BaseBone == "Root" && reaction.Base.Frequency == 3 && reaction.Base.DragForce == .2f && reaction.Reactions.Single().Frequency == 4,
             "Reaction reference/inheritance/name matching failed");
         Require(reaction.Base.SwingFactor == null && reaction.Strong.Frequency == null, "Missing engine defaults were invented");
+        var curve = reaction with { Reactions = [reaction.Reactions[0] with { ReactionSpeed = 15 }, reaction.Reactions[0] with { ReactionSpeed = 5, SwingFactor = .25f, SubWind = System.Numerics.Vector3.Zero }] };
+        var oldWind = new BphysicsClothProfile("Ribbon","Root");
+        var gentle = ArmorWindTuning.Gentle(oldWind, .1f, 25, curve.NormalSample);
+        Require(curve.NormalSampleIndex == 2 && gentle == (oldWind with { WindDrag = .25f, SubWindFactorMain = 0 }) &&
+            ArmorWindTuning.Gentle(gentle, .1f, 25, curve.NormalSample) == gentle, "Gentle tuning used a higher-speed sample or amplified wind.");
         Add("parent", Map(("$parent", new Byml("Work/child.gyml"))));
         try { TotkClothReactionProfiles.ReadActor("Test", p => files.GetValueOrDefault(p)); throw new Exception("Cyclic reaction was accepted"); } catch (InvalidDataException) { }
         Add("parent", Map(("$parent", new Byml("Work/../private.gyml"))));

@@ -189,6 +189,33 @@ public static class BphyssbBridge
         return Load(outputPath);
     }
 
+    // A compatibility review never renames or reparents bones. Apply its pose and
+    // curve edits to the same archive, then serialize and decode it just once.
+    internal static BphyssbDocumentSummary ApplySupportAdjustments(BphyssbDocumentSummary document,
+        IReadOnlyDictionary<int, BphyssbPoseBone> poses, IReadOnlyDictionary<int, Vector4[]> curves)
+    {
+        return EditConnections(document, data =>
+        {
+            if (poses.Count > 0)
+            {
+                var supports = RequireList(data, SupportBoneListHash, "support_bone_list");
+                foreach (var record in supports.Objects)
+                {
+                    if (!poses.TryGetValue(GetInt(record, TargetBoneHash), out var pose)) continue;
+                    SetVector3(record, SourceBaseTranslationHash, pose.Translation);
+                    SetVector4(record, SourceBaseRotationHash, Vector4.Normalize(pose.Rotation));
+                }
+            }
+
+            if (curves.Count > 0)
+            {
+                var table = RequireList(data, ConnectionCurveListHash, "connection_curve_list");
+                foreach (var (index, keys) in curves)
+                    SidecarCurveEditing.Write(table, index, keys);
+            }
+        });
+    }
+
     public static BphyssbDocumentSummary UpdateBone(
         BphyssbDocumentSummary document,
         int boneIndex,
@@ -1446,6 +1473,7 @@ public static class BphyssbBridge
                 throw new InvalidDataException($"BPHHB references helper bone #{boneId}, but its bone list contains {sourceBoneNames.Length} entries.");
         }
 
+        BotwSkeletonNames.CheckAliases(requiredBoneIds.Select(id => sourceBoneNames[id]), BotwSkeletonNames.Support);
         var targetBoneIds = requiredBoneIds
             .Select((sourceBoneId, targetBoneId) => (sourceBoneId, targetBoneId))
             .ToDictionary(pair => pair.sourceBoneId, pair => pair.targetBoneId);
@@ -1481,7 +1509,7 @@ public static class BphyssbBridge
         foreach (var sourceBoneId in requiredBoneIds)
         {
             var targetBone = new BotwAampWriter.AampObjectNode($"bone_{boneList.Objects.Count}");
-            targetBone.Parameters.Add(RawString(NameHash, 8, sourceBoneNames[sourceBoneId]));
+            targetBone.Parameters.Add(RawString(NameHash, 8, BotwSkeletonNames.Support(sourceBoneNames[sourceBoneId])));
             boneList.Objects.Add(targetBone);
         }
 

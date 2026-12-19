@@ -67,6 +67,22 @@ internal static class BotwCollisionBuilder
             output.LongLength);
     }
 
+    internal static byte[] CookActor(IReadOnlyList<BotwCollisionMesh> meshes,string bodyName)
+    {
+        var chunks = meshes.SelectMany(m => CreateChunks(m,1,Vector3.Zero)).ToArray();
+        if (chunks.Length == 0) throw new InvalidDataException("No solid collision geometry.");
+        var raw = BuildActorRigidBody(chunks,bodyName,bodyName);
+        ValidateHavok(raw);
+        return raw;
+    }
+
+    internal static byte[] CookPlacement(IReadOnlyList<BotwCollisionMesh> meshes)
+    {
+        var chunks = meshes.SelectMany(m => CreateChunks(m, 1, Vector3.Zero)).ToArray();
+        if (chunks.Length == 0) throw new InvalidDataException("No solid collision geometry.");
+        return BuildStaticCompound(chunks);
+    }
+
     private static byte[] BuildStaticCompound(IReadOnlyList<CollisionChunk> chunks)
     {
         var root = JsonNode.Parse(IceHailRuntime.ReadCompoundTemplate())?.AsObject()

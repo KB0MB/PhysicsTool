@@ -40,7 +40,11 @@ internal sealed partial class BphscDocument
 
     internal static BphscDocument Parse(byte[] bytes) => new(bytes);
 
-    private BphscDocument(byte[] bytes)
+    // Some field tiles contain extra water metadata outside the body table.
+    // Keep it opaque for fixed-size shape edits; do not expose it as an editable body.
+    internal static BphscDocument ParseField(byte[] bytes) => new(bytes, preserveWater: true);
+
+    private BphscDocument(byte[] bytes, bool preserveWater = false)
     {
         if (bytes.Length < HeaderSize || bytes.Length > 512 * 1024 * 1024 || !bytes.AsSpan(0, 6).SequenceEqual("Phive\0"u8))
             throw new InvalidDataException("Not a supported BPHSC file.");
@@ -98,8 +102,8 @@ internal sealed partial class BphscDocument
             for (int i = 0; i < entry.Item2; i++)
             {
                 int at = offset + i * entry.Item3, body = U16(at);
-                if (body >= 64) throw new InvalidDataException("Invalid BPHSC water body index.");
-                bodyIds.Add(body);
+                if (body >= 64 && !preserveWater) throw new InvalidDataException("Invalid BPHSC water body index.");
+                if (body < 64) bodyIds.Add(body);
                 water.Add(ReadWater(water.Count, entry.Item1, at));
             }
             slot++;

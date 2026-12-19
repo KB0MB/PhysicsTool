@@ -7,15 +7,18 @@ namespace PhysicsTool.Desktop.Rendering;
 internal sealed class SceneRenderTarget(GL gl) : IDisposable
 {
     private uint _framebuffer, _color, _depth;
+    internal uint BaseColor { get; private set; }
+    internal uint SurfaceNormal { get; private set; }
     private bool _fullPrecision;
     private int _width, _height;
     private bool _sampleable, _hdr;
     internal uint ColorTexture => _sampleable ? _color : throw new InvalidOperationException("Target is not sampleable.");
     internal uint DepthTexture => _sampleable ? _depth : throw new InvalidOperationException("Target is not sampleable.");
 
-    internal unsafe void Bind(int width, int height, bool sampleable = false, bool hdr = false, bool fullPrecision = false)
+    internal unsafe void Bind(int width, int height, bool sampleable = false, bool hdr = false, bool fullPrecision = false, bool surfaces = false)
     {
-        if (_framebuffer != 0 && width == _width && height == _height && sampleable == _sampleable && hdr == _hdr && fullPrecision == _fullPrecision)
+        if (surfaces && !sampleable) throw new ArgumentException("Surface attachments require a sampleable target.");
+        if (_framebuffer != 0 && width == _width && height == _height && sampleable == _sampleable && hdr == _hdr && fullPrecision == _fullPrecision && surfaces == (BaseColor != 0))
         {
             gl.BindFramebuffer(FramebufferTarget.Framebuffer, _framebuffer);
             return;
@@ -44,6 +47,13 @@ internal sealed class SceneRenderTarget(GL gl) : IDisposable
                 }
                 _color = Texture(fullPrecision ? InternalFormat.Rgba32f : hdr ? InternalFormat.Rgba16f : InternalFormat.Rgba8, PixelFormat.Rgba, fullPrecision ? PixelType.Float : hdr ? PixelType.HalfFloat : PixelType.UnsignedByte, FramebufferAttachment.ColorAttachment0);
                 _depth = Texture(InternalFormat.DepthComponent24, PixelFormat.DepthComponent, PixelType.UnsignedInt, FramebufferAttachment.DepthAttachment);
+                if (surfaces)
+                {
+                    BaseColor = Texture(InternalFormat.Rgba8, PixelFormat.Rgba, PixelType.UnsignedByte, FramebufferAttachment.ColorAttachment1);
+                    SurfaceNormal = Texture(InternalFormat.Rgba8, PixelFormat.Rgba, PixelType.UnsignedByte, FramebufferAttachment.ColorAttachment2);
+                    ReadOnlySpan<DrawBufferMode> targets = [DrawBufferMode.ColorAttachment0, DrawBufferMode.ColorAttachment1, DrawBufferMode.ColorAttachment2];
+                    gl.DrawBuffers(targets);
+                }
             }
             else
             {
@@ -63,12 +73,14 @@ internal sealed class SceneRenderTarget(GL gl) : IDisposable
         finally { gl.BindRenderbuffer(RenderbufferTarget.Renderbuffer, 0); }
     }
 
-    internal void Present(uint destination)
+    internal void Present(uint destination, bool copyDepth = false)
     {
         gl.Disable(EnableCap.ScissorTest);
         gl.BindFramebuffer(FramebufferTarget.ReadFramebuffer, _framebuffer);
         gl.BindFramebuffer(FramebufferTarget.DrawFramebuffer, destination);
-        gl.BlitFramebuffer(0, 0, _width, _height, 0, 0, _width, _height, ClearBufferMask.ColorBufferBit, BlitFramebufferFilter.Nearest);
+        var mask = ClearBufferMask.ColorBufferBit;
+        if (copyDepth) mask |= ClearBufferMask.DepthBufferBit;
+        gl.BlitFramebuffer(0, 0, _width, _height, 0, 0, _width, _height, mask, BlitFramebufferFilter.Nearest);
         gl.BindFramebuffer(FramebufferTarget.Framebuffer, destination);
     }
 
@@ -86,6 +98,9 @@ internal sealed class SceneRenderTarget(GL gl) : IDisposable
 
     public void Dispose()
     {
+        if (BaseColor != 0) gl.DeleteTexture(BaseColor);
+        if (SurfaceNormal != 0) gl.DeleteTexture(SurfaceNormal);
+        BaseColor = SurfaceNormal = 0;
         if (_depth != 0) { if (_sampleable) gl.DeleteTexture(_depth); else gl.DeleteRenderbuffer(_depth); }
         if (_color != 0) { if (_sampleable) gl.DeleteTexture(_color); else gl.DeleteRenderbuffer(_color); }
         if (_framebuffer != 0) gl.DeleteFramebuffer(_framebuffer);

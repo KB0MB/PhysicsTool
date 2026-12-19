@@ -39,6 +39,24 @@ internal sealed unsafe class IconShadowMap : IDisposable
         }
         float margin = radius * .02f;
         Camera = view * Matrix4x4.CreateOrthographicOffCenter(low.X-margin, high.X+margin, low.Y-margin, high.Y+margin, -high.Z-margin, -low.Z+margin);
+        BeginDepth();
+    }
+
+    internal void BeginField(Vector3 eye, Vector3 light)
+    {
+        // An unrotated camera pan must not change the light's texel grid.
+        const float span = 256f, step = span / Size;
+        var view = Matrix4x4.CreateLookAt(Vector3.Zero,-light,Math.Abs(light.Y) > .99f ? Vector3.UnitZ : Vector3.UnitY);
+        var center = Vector3.Transform(eye,view);
+        view.Translation = new(-MathF.Round(center.X / step) * step, -MathF.Round(center.Y / step) * step, -center.Z - 384);
+        // System.Numerics orthographic depth is [0,1]; use OpenGL's full clip range.
+        Camera = view * Matrix4x4.CreateOrthographic(span,span,0,576) *
+            Matrix4x4.CreateScale(1,1,2) * Matrix4x4.CreateTranslation(0,0,-1);
+        BeginDepth();
+    }
+
+    private void BeginDepth()
+    {
         _gl.BindFramebuffer(FramebufferTarget.Framebuffer, _framebuffer);
         _gl.FramebufferTextureLayer(FramebufferTarget.Framebuffer, FramebufferAttachment.DepthAttachment, Texture, 0, 0);
         var none = GLEnum.None;

@@ -21,10 +21,11 @@ internal static class Dialogs
         var window = Window(title, panel); var close = new Button { Content = "Close", HorizontalAlignment = HorizontalAlignment.Right };
         close.Click += (_, _) => window.Close(); panel.Children.Add(close); await window.ShowDialog(owner);
     }
-    public static async Task<bool> Confirm(Window owner, string title, string question)
+    public static async Task<bool> Confirm(Window owner, string title, string question,CheckBox? option=null)
     {
         var panel = new StackPanel { Margin = new Thickness(24), Spacing = 18 };
         panel.Children.Add(new ScrollViewer { MaxHeight = 420, Content = new TextBlock { Text = question, TextWrapping = TextWrapping.Wrap } });
+        if(option!=null) panel.Children.Add(option);
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
         var window = Window(title, panel); var cancel = new Button { Content = "Cancel", IsCancel = true }; var yes = new Button { Content = "Confirm", IsDefault = true };
         cancel.Click += (_, _) => window.Close(false); yes.Click += (_, _) => window.Close(true);

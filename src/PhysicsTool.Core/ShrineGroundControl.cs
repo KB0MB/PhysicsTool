@@ -77,15 +77,14 @@ internal sealed partial class ShrinePlacementEditor
             Scene.Actors.FirstOrDefault(a => selected.GroupGuid != 0 && a.GroupGuid == selected.GroupGuid && a.Name.StartsWith("GroundControlActor", StringComparison.Ordinal));
         if (controller == null) return null;
         if (PlacementOnly) return new(controller.Index, -1, [], "GroundControl requires coordinated collision editing. Reopen the scene without Placement only.", "GroundControl requires coordinated collision editing.");
-        var body = Compound?.Bodies.SingleOrDefault(b => b.PlacementGroupId != 0 && b.PlacementGroupId == controller.GroupGuid);
+        var owner = UpdatesCompound ? Compound : _field.GroupOwner(controller);
+        var body = owner?.Bodies.SingleOrDefault(b => b.PlacementGroupId != 0 && b.PlacementGroupId == controller.GroupGuid);
         var members = Scene.Actors.Where(a => a.GroupGuid != 0 && a.GroupGuid == controller.GroupGuid).Select(a => a.Index).ToArray();
         string? restriction = null, moveRestriction = null;
         if (body == null || controller.GroupId == 0 || body.GroupId != controller.GroupId)
             restriction = "The controller's GroupID/GroupGUID does not match a collision body.";
         else if (Scene.Actors.Count(a => a.GroupGuid == controller.GroupGuid && a.Name.StartsWith("GroundControlActor", StringComparison.Ordinal)) != 1)
             restriction = "Several controllers share this group. Resolve that ambiguity before editing it.";
-        else if (Compound!.Water.Count != 0 || Compound.ExternalMeshCount != 0)
-            restriction = "GroundControl editing for water or external collision meshes is not supported yet.";
         else
         {
             foreach (int index in members)
@@ -96,12 +95,12 @@ internal sealed partial class ShrinePlacementEditor
                     restriction = "This group has mixed identifiers or merged-scene placements that require additional link handling.";
                 if (Scene.Actors.Count(a => CollisionId(a) == CollisionId(actor)) != 1)
                     restriction = "A group member shares its collision placement ID with another actor. Collision ownership is ambiguous.";
-                var link = Compound.ActorLinks.SingleOrDefault(l => l.Hash == CollisionId(actor));
+                var link = owner!.ActorLinks.SingleOrDefault(l => l.Hash == CollisionId(actor));
                 if (link == null || link.BodyIndex != body.Index || link.GroupId != body.GroupId)
                     restriction = "A group member is missing its matching BPHSC actor link.";
             }
             var hashes = members.Select(i => CollisionId(Scene.Actors[i])).ToHashSet();
-            if (Compound.ActorLinks.Any(l => l.BodyIndex == body.Index && !hashes.Contains(l.Hash)))
+            if (owner!.ActorLinks.Any(l => l.BodyIndex == body.Index && !hashes.Contains(l.Hash)))
                 restriction = "This collision group contains actors not resolved in the loaded BANC scene.";
             // Constraint poses, rails and AI positions can be world-space. Pivot-only
             // edits leave all member actors in place; moving the assembly needs more care.
@@ -112,6 +111,8 @@ internal sealed partial class ShrinePlacementEditor
                     moveRestriction = "This group has rails or physics constraints. Edit its pivot without moving members; assembly relocation is not supported for these links yet.";
             }
         }
+        if (!UpdatesCompound && moveRestriction != null)
+            restriction = "This field group uses rails or constraints and cannot move independently.";
         return new(controller.Index, body?.Index ?? -1, members, restriction, restriction ?? moveRestriction);
     }
 
@@ -120,7 +121,7 @@ internal sealed partial class ShrinePlacementEditor
         if (PlacementOnly) return "GroundControl editing is unavailable in Placement only mode.";
         var actor = Scene.Actors[index];
         if (!actor.Name.StartsWith("GroundControlActor", StringComparison.Ordinal) || actor.GroupGuid == 0 || actor.GroupId == 0 ||
-            Compound?.Bodies.Count(b => b.PlacementGroupId == actor.GroupGuid && b.GroupId == actor.GroupId) != 1)
+            (UpdatesCompound ? Compound : _field.GroupOwner(actor))?.Bodies.Count(b => b.PlacementGroupId == actor.GroupGuid && b.GroupId == actor.GroupId) != 1)
             return "The controller needs a matching collision group before its movement can be edited.";
         if (_original.Scene.Actors.Count(a => a.SourceScene == actor.SourceScene && a.SourceIndex == actor.SourceIndex) != 1)
             return "This controller's source is reused. Its movement cannot be edited independently.";
@@ -136,6 +137,8 @@ internal sealed partial class ShrinePlacementEditor
         if (pivot.Scale != controller.Scale) throw new NotSupportedException("GroundControl pivots cannot be scaled.");
         bool moving = pivot != ShrineTransform.Local(controller);
         bool rebinding = groupId != controller.GroupId || guid != controller.GroupGuid;
+        if (!UpdatesCompound && rebinding)
+            throw new NotSupportedException("Field groups must retain their existing IDs.");
         string? restriction = moving || rebinding ? group.Restriction : GroundControlParameterRestriction(group.Controller);
         if (restriction is { } reason) throw new NotSupportedException(reason);
         if (moving && moveMembers && group.MoveRestriction is { } moveReason) throw new NotSupportedException(moveReason);
@@ -161,7 +164,8 @@ internal sealed partial class ShrinePlacementEditor
         {
             if (!Matrix4x4.Invert(controller.WorldTransform, out var inverse)) throw new InvalidDataException("Controller pivot cannot be inverted.");
             var target = ShrineSceneAssets.Placement(controller with { Position = pivot.Position, Rotation = pivot.Rotation, Scale = pivot.Scale });
-            var delta = inverse * target;
+            var delta = ShrineTransform.SameLinear(controller.WorldTransform,target)
+                ? Matrix4x4.CreateTranslation(target.Translation-controller.Position) : inverse * target;
             if (moveMembers)
                 foreach (int member in group.Members.Where(i => i != group.Controller))
                 {

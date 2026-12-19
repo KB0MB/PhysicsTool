@@ -6,7 +6,10 @@ using Revrs;
 
 namespace HKCLTool;
 
-internal sealed record TotkPolytopeDocument(Byml Root, IReadOnlyList<BotwCollisionMesh> Meshes);
+internal sealed record TotkPolytopeDocument(Byml Root, IReadOnlyList<BotwCollisionMesh> Meshes)
+{
+    internal IReadOnlyList<int> SourceIndices { get; init; } = [];
+}
 
 internal static class TotkPolytopeBuilder
 {
@@ -24,8 +27,11 @@ internal static class TotkPolytopeBuilder
             throw new InvalidDataException("Collision scale and offset must be finite, with a positive scale.");
         var hulls = new List<BotwCollisionMesh>();
         var names = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var mesh in meshes.Where(m => m.Included))
+        var sourceIndices = new List<int>();
+        for (int i = 0; i < meshes.Count; i++)
         {
+            var mesh = meshes[i];
+            if (!mesh.Included) continue;
             var part = 0;
             foreach (var component in Components(mesh))
             {
@@ -34,6 +40,7 @@ internal static class TotkPolytopeBuilder
                 var name = part++ == 0 ? baseName : baseName + "_part" + part;
                 for (var suffix = 2; !names.Add(name); suffix++) name = baseName + "_" + suffix;
                 hulls.Add(Hull(name, points, mesh.Material));
+                sourceIndices.Add(i);
                 if (hulls.Count > MaximumHulls) throw new InvalidDataException("Too many collision parts. Use a simpler collision model.");
             }
         }
@@ -69,7 +76,7 @@ internal static class TotkPolytopeBuilder
         }
         var compound = new Properties(properties.Select(p => p.Min).Aggregate(Vector3.Min), properties.Select(p => p.Max).Aggregate(Vector3.Max), center, tensor, volume);
         var root = Map(("AutoCalc", compound.Node()), ("Polytope", new Byml(polytopes)));
-        return new(root, hulls);
+        return new(root, hulls) { SourceIndices = sourceIndices };
     }
 
     public static void Write(TotkPolytopeDocument document, string path)

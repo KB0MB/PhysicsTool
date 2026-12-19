@@ -71,6 +71,34 @@ internal sealed class BotwShaderGpuChecks : Application
                     Console.WriteLine($"PASS: BotW behavior {behavior}, nonblank GPU render, live constants and exact restoration ({string.Join(',',red)}).");
                 }
                 native.Options["uking_material_behave"] = 0;
+                var baseline = Sample();
+                int variants = renderer.CompiledMapVariants;
+                var animated = native.Parameters["const_color0"];
+                (animated[0], animated[2]) = (animated[2], animated[0]);
+                if (Sample().SequenceEqual(baseline)) throw new Exception("In-place material animation was missed.");
+                (animated[0], animated[2]) = (animated[2], animated[0]);
+                if (!Sample().SequenceEqual(baseline) || renderer.CompiledMapVariants != variants)
+                    throw new Exception("Restoring a live parameter changed pixels or recompiled the shader.");
+                Console.WriteLine("PASS: in-place material updates reuse the linked shader and restore exact pixels.");
+                int skinFrame = 0, paletteUpdates = 0;
+                model.MapSkins.Add(new(0, [new(mesh, [[0,1],[0,1],[0,1]], [[.5f,.5f],[.5f,.5f],[.5f,.5f]])],
+                    Matrix4x4.Identity, _ => skinFrame, frame =>
+                    {
+                        paletteUpdates++;
+                        return [Matrix4x4.Identity, Matrix4x4.CreateTranslation(8 * frame, 0, 0)];
+                    }));
+                if (!Sample().SequenceEqual(baseline) || !Sample().SequenceEqual(baseline) || paletteUpdates != 1)
+                    throw new Exception("Skinning changed the bind pose or resampled an unchanged frame.");
+                skinFrame = 1;
+                if (Sample().Take(3).Any(v => v != 0)) throw new Exception("Animated vertices did not leave the test pixel.");
+                skinFrame = 2;
+                renderer.Draw(model, new HashSet<int> { 0 }, Matrix4x4.Identity, Vector3.UnitZ, 32, 32);
+                if (paletteUpdates != 2) throw new Exception("Hidden actor still sampled its skeleton.");
+                var unanimated = new VisualModelData();
+                unanimated.Meshes.Add(mesh);
+                model = unanimated;
+                if (!Sample().SequenceEqual(baseline)) throw new Exception("Reused VAO retained the previous actor's pose.");
+                Console.WriteLine("PASS: GPU skinning, frame reuse, hidden actor and static VAO restoration.");
                 native.Options["gsys_alpha_test_enable"] = 1;
                 native.Options["gsys_alpha_test_func"] = 6;
                 native.Options["uking_transparency_color"] = 104;
@@ -80,7 +108,24 @@ internal sealed class BotwShaderGpuChecks : Application
                 if (Sample().Take(3).Any(v => v > 0)) throw new Exception("Alpha test failed to discard.");
                 native.Parameters["const_value0"] = [1];
                 if (Sample().Take(3).Max() < 10) throw new Exception("Alpha test discarded opaque material.");
-                Console.WriteLine("PASS: native alpha cutout and opaque restoration.");
+                // Cutouts discard below threshold but must not dim accepted fragments.
+                native.Options["gsys_renderstate"] = 1;
+                var covered = Sample();
+                native.Parameters["const_value0"] = [.25f];
+                if (Sample().Take(3).Any(v=>v!=0)) throw new Exception("Mask kept a rejected fragment.");
+                native.Parameters["const_value0"] = [.75f];
+                if (!Sample().SequenceEqual(covered)) throw new Exception("Mask applied fractional opacity after alpha test.");
+                foreach (int mode in new[] { 2, 3 })
+                {
+                    native.Options["gsys_renderstate"] = mode;
+                    var blended = Sample();
+                    for (int c=0; c<3; c++)
+                        if (Math.Abs(blended[c] - covered[c]*.75f) > 2)
+                            throw new Exception($"Render state {mode} lost fractional opacity.");
+                }
+                native.Options.Remove("gsys_renderstate");
+                native.Parameters["const_value0"] = [1];
+                Console.WriteLine("PASS: native cutout coverage and translucent/custom alpha blending.");
                 native.Options["gsys_alpha_test_enable"] = 0;
                 native.Options["uking_albedo_color"] = 0;
                 native.Options["uking_texcoord0_srt"] = 0;

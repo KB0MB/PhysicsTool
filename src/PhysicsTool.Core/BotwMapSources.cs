@@ -13,15 +13,21 @@ internal sealed class BotwMapSources
     private readonly Dictionary<string, BotwSarcArchive?> _archives = new(StringComparer.OrdinalIgnoreCase);
     private BotwTerrainSurface? _terrainSurface;
     private string? _shrine;
+    private BotwMapSources? _overlay, _retail;
     internal static bool IsShrine(string name) => name.Length == 10 && name.StartsWith("Dungeon", StringComparison.Ordinal) && name.AsSpan(7).IndexOfAnyExceptInRange('0', '9') < 0;
     internal const string FinalTrial = "FinalTrial";
-    internal static bool IsIndoor(string scene) => scene == FinalTrial || IsShrine(scene);
-    internal static string MapType(string scene) => scene == FinalTrial ? "MainFieldDungeon" : IsShrine(scene) ? "CDungeon" : "MainField";
+    internal const string Ruta = "RemainsWater";
+    internal const string Medoh = "RemainsWind";
+    internal const string Rudania = "RemainsFire";
+    internal const string Naboris = "RemainsElectric";
+    internal static bool IsBeast(string? scene) => scene is Ruta or Medoh or Rudania or Naboris;
+    internal static bool IsIndoor(string scene) => scene == FinalTrial || IsBeast(scene) || IsShrine(scene);
+    internal static string MapType(string scene) => scene == FinalTrial || IsBeast(scene) ? "MainFieldDungeon" : IsShrine(scene) ? "CDungeon" : "MainField";
     internal static string PlacementPath(string scene,string layer) => $"Map/{MapType(scene)}/{scene}/{scene}_{layer}.smubin";
     internal BotwMapSources ForScene(string scene)
     {
         _ = Center(scene);
-        return _shrine == scene || !IsIndoor(scene) && _shrine == null ? this : new(Roots) { _shrine = IsIndoor(scene) ? scene : null };
+        return _shrine == scene || !IsIndoor(scene) && _shrine == null ? this : new(Roots) { _shrine = IsIndoor(scene) ? scene : null, _overlay = _overlay, _retail = _retail };
     }
     internal string[] Shrines()
     {
@@ -36,12 +42,13 @@ internal sealed class BotwMapSources
                 foreach (string directory in Directory.EnumerateDirectories(maps))
                     if (IsShrine(Path.GetFileName(directory))) names.Add(Path.GetFileName(directory));
         }
-        if(Roots.Any(r=>File.Exists(Path.Combine(r,"Pack",FinalTrial+".pack")) ||
-            Directory.Exists(Path.Combine(r,"Map",MapType(FinalTrial),FinalTrial))))
+        foreach (string scene in new[] { FinalTrial, Ruta, Medoh, Rudania, Naboris })
         {
-            var trial=ForScene(FinalTrial);
-            if(trial.Locate(PlacementPath(FinalTrial,"Static"),false)!=null ||
-                trial.Locate(PlacementPath(FinalTrial,"Dynamic"),false)!=null) names.Add(FinalTrial);
+            if (!Roots.Any(r => File.Exists(Path.Combine(r,"Pack",scene+".pack")) ||
+                Directory.Exists(Path.Combine(r,"Map",MapType(scene),scene)))) continue;
+            var dungeon=ForScene(scene);
+            if (dungeon.Locate(PlacementPath(scene,"Static"),false)!=null ||
+                dungeon.Locate(PlacementPath(scene,"Dynamic"),false)!=null) names.Add(scene);
         }
         return names.ToArray();
     }
@@ -63,13 +70,21 @@ internal sealed class BotwMapSources
     }
     internal BotwTerrainSurface TerrainSurface(byte[] tscb, CancellationToken cancellation) => _terrainSurface ??= BotwTerrainTextures.Load(this, tscb, cancellation);
     internal BotwMapSources(IEnumerable<string> roots) => Roots = roots.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    internal BotwMapSources(BotwMapSources overlay, BotwMapSources retail) : this(overlay.Roots.Concat(retail.Roots))
+        => (_overlay, _retail) = (overlay, retail);
+    internal static BotwMapSources WithOverlay(IEnumerable<string> overlay, IEnumerable<string> retail)
+        => new(new BotwMapSources(overlay), new BotwMapSources(retail));
     internal static IReadOnlyList<string> FindRoots(string folder)
     {
         folder = Path.GetFullPath(folder);
         if (!Directory.Exists(folder)) throw new DirectoryNotFoundException(folder);
-        bool Resource(string path) => Directory.Exists(Path.Combine(path,"Map","MainField")) || File.Exists(Path.Combine(path,"Pack","TitleBG.pack")) || Directory.Exists(Path.Combine(path,"Terrain"));
+        bool Resource(string path) => Directory.Exists(Path.Combine(path,"Map","MainField")) || File.Exists(Path.Combine(path,"Pack","TitleBG.pack")) || File.Exists(Path.Combine(path,"Pack","AocMainField.pack")) || Directory.Exists(Path.Combine(path,"Terrain"));
         foreach (string direct in new[] { folder, Path.Combine(folder, "content"), Path.Combine(folder, "romfs") })
-            if (Resource(direct)) return [direct];
+            if (Resource(direct))
+            {
+                var addons = new[] { Path.Combine(folder, "aoc", "0010"), Path.Combine(direct, "0010") };
+                return addons.Where(Resource).Append(direct).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            }
         var titles = new List<(string Root, string Id, int Kind, int Version)>();
         foreach (string title in Directory.EnumerateDirectories(folder).Prepend(folder))
         {
@@ -257,17 +272,9 @@ internal sealed class BotwMapSources
         foreach (string layer in new[] { "Static", "Dynamic" })
         {
             string relative = PlacementPath(section,layer);
-            if (overlayScene.Locate(relative, true) is not {} supplied) continue;
+            var candidate = shrine ? overlayScene.Locate(relative, true) : LocateFieldPlacement(relative, vanilla);
+            if (candidate is not {} supplied) continue;
             var original = retailScene.Locate(relative, true);
-            // A repacked TitleBG may contain stock base maps superseded by DLC.
-            // Compare embedded entries to the same retail pack, not the DLC winner.
-            if (!shrine && supplied.Entry != null)
-            {
-                string name = Path.GetFileName(supplied.Path);
-                string? path = vanilla.Roots.Select(r => Path.Combine(r, "Pack", name)).FirstOrDefault(File.Exists);
-                if (path != null && vanilla.Archive(path)?.Entries.FirstOrDefault(e => e.Name == relative) is {} entry)
-                    original = (path, entry);
-            }
             if (original == null) return true;
             var a = overlayScene.ReadLocated(supplied);
             var b = retailScene.ReadLocated(original.Value);
@@ -276,12 +283,48 @@ internal sealed class BotwMapSources
         }
         return false;
     }
+    private (string Path, BotwSarcEntry? Entry)? PackEntry(string root, string name, string relative)
+    {
+        string path = Path.Combine(root, "Pack", name);
+        return File.Exists(path) && Archive(path)?.Entries.FirstOrDefault(e => e.Name == relative) is {} entry
+            ? (path, entry) : null;
+    }
+
+    private (string Path, BotwSarcEntry? Entry)? LocateFieldPlacement(string relative, BotwMapSources? stock)
+    {
+        foreach (string root in Roots)
+        {
+            string loose = Path.Combine(root, relative);
+            if (stock != null && File.Exists(loose)) return (loose, null);
+            foreach (string name in new[] { "AocMainField.pack", "TitleBG.pack" })
+            {
+                // A merged dump may have base loose maps alongside the DLC archive.
+                if (stock == null && name == "TitleBG.pack" && File.Exists(loose)) return (loose, null);
+                if (PackEntry(root, name, relative) is not {} packed) continue;
+                // Repacking another resource is not a placement override. Compare
+                // against the matching stock archive, not the effective DLC map.
+                if (stock != null && stock.Roots.Select(r => stock.PackEntry(r, name, relative))
+                        .FirstOrDefault(p => p.HasValue) is {} original)
+                {
+                    var a = ReadLocated(packed);
+                    var b = stock.ReadLocated(original);
+                    if (a.AsSpan().SequenceEqual(b) || BotwMapDocument.Decode(a).AsSpan().SequenceEqual(BotwMapDocument.Decode(b))) continue;
+                }
+                return packed;
+            }
+        }
+        return null;
+    }
+
     internal bool HasFieldSection(string section) => Locate($"Map/MainField/{section}/{section}_Dynamic.smubin", true) != null ||
         Locate($"Map/MainField/{section}/{section}_Static.smubin", true) != null;
     private (string Path, BotwSarcEntry? Entry)? Locate(string relative, bool field)
     {
         relative = relative.Replace('\\', '/');
         if (Path.IsPathRooted(relative) || relative.Split('/').Any(s => s is ".." or ".")) throw new InvalidDataException("Unsafe map resource path.");
+        if (_shrine == null && field && relative.StartsWith("Map/MainField/", StringComparison.Ordinal) &&
+            (relative.EndsWith("_Static.smubin", StringComparison.Ordinal) || relative.EndsWith("_Dynamic.smubin", StringComparison.Ordinal)))
+            return _overlay?.LocateFieldPlacement(relative, _retail) ?? (_retail ?? this).LocateFieldPlacement(relative, null);
         var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string root in Roots)
         {
